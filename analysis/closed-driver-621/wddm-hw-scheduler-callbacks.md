@@ -165,3 +165,15 @@ established. In particular, the WDK requires the
 previous GPU log to receive no further entries once
 `DxgkDdiSetSchedulingLogBuffer` returns; pointer replacement alone is not
 proof of that contract. No log-buffer DDI is registered here.
+
+`140e3ef80` distinguishes the two paths by node type. After testing bit 0
+of node `+8`, `140e3f037..07b` tests types 1, 22–24 and 36 (mask
+`0x1001c00002`) and signals the worker event if the source pointers and
+worker are present. `140e3f097..0c8` directly calls `140e3c0c0` only for
+types 11–16 or 29 with engine `+0x410` and `+0x400` nonzero. These sets
+are disjoint for a stable node type. This caller does not establish a
+race between the writers. The unresolved case is replacement versus a
+running writer: `1418c0929` chooses the alternate scheduler when node
+`+4` bit 25 is set and `+8` bit 28 is clear. Otherwise it looks up the
+engine for `14191de70`. That choice alone does not establish which types
+can reach the mutex-only replacement path.

@@ -25,6 +25,10 @@ pub struct Record {
 const _: () = {
     assert!(core::mem::size_of::<Header>() == 32);
     assert!(core::mem::size_of::<Record>() == 32);
+    assert!(core::mem::offset_of!(Header, count) == 8);
+    assert!(core::mem::offset_of!(Record, zero) == 8);
+    assert!(core::mem::offset_of!(Record, context) == 16);
+    assert!(core::mem::offset_of!(Record, kind) == 24);
 };
 
 /// Write one record and return whether the new index reached the threshold.
