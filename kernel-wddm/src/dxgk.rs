@@ -6384,7 +6384,7 @@ unsafe fn bind_queue_ring(
 
 /// Write put and ring the doorbell for every channel a user submission
 /// names. A kick is written only for a queue of the same context with
-/// exactly the ring it names; the first that is not ends the call.
+/// exactly the ring it names; if one is not, nothing is written.
 #[inline(never)]
 unsafe fn kick_queue_rings(
     ctx: *mut WddmAdapterContext,
@@ -6399,16 +6399,23 @@ unsafe fn kick_queue_rings(
     let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ctx).gsp_lock });
     let hw = unsafe { &mut *(*ctx).hw_exec };
     let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
-    for (i, kick) in submission.kicks().enumerate() {
-        let found = hw.find_queue_ring(ch, kick.channel_id, kick.ring_va, kick.entries);
-        // The first kick is the queue's own.
-        let ok = match found {
-            Some(s) if i != 0 || s == slot => unsafe { hw.kick_queue_ring(bar0, ch, s, kick.put) },
-            _ => false,
+    // Every kick is checked before the first write: a submission is
+    // either started on all its channels or on none.
+    let member =
+        |hw: &HwExecManager, i: usize, kick: &nv_win_core::scheduler::hw_queue_wire::Kick| {
+            hw.find_queue_ring(ch, kick.channel_id, kick.ring_va, kick.entries)
+                // The first kick is the queue's own.
+                .filter(|&s| (i != 0 || s == slot) && hw.can_kick_queue_ring(ch, s, kick.put))
         };
-        if !ok {
+    for (i, kick) in submission.kicks().enumerate() {
+        if member(hw, i, kick).is_none() {
             // Stock answers a dead channel or a bad record this way.
             return NvStatus::INVALID_ARGUMENT;
+        }
+    }
+    for (i, kick) in submission.kicks().enumerate() {
+        if let Some(s) = member(hw, i, kick) {
+            unsafe { hw.kick_queue_ring(bar0, ch, s, kick.put) };
         }
     }
     NvStatus::OK
@@ -6423,37 +6430,37 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
         let ctx = w.adapter;
         let mut closed = 0u32;
         {
-        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
-        let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
-        if w.tracked {
-            use nv_win_core::scheduler::hw_queue::Destroyed;
-            // Stock never waits here. A bound queue's member is closed
-            // below; its channel goes with the context's group.
-            let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
-                Ok(Destroyed::Idle { binding }) => {
-                    closed = binding;
-                    (0, 0)
-                }
-                Ok(Destroyed::Pending {
-                    binding,
-                    unfinished,
-                }) => {
-                    closed = binding;
-                    (1, unfinished)
-                }
-                Ok(Destroyed::Kept) => (2, 0),
-                Err(_) => (3, 0),
-            };
-            klog::record(
-                b"HwQDel",
-                u64::from(w.handle),
-                code,
-                u64::from(unfinished),
-                wddm_state.hwq.in_use() as u64,
-            );
-        } else {
-            let _ = wddm_state.destroy_hw_queue(w.handle);
-        }
+            let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+            let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
+            if w.tracked {
+                use nv_win_core::scheduler::hw_queue::Destroyed;
+                // Stock never waits here. A bound queue's member is closed
+                // below; its channel goes with the context's group.
+                let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
+                    Ok(Destroyed::Idle { binding }) => {
+                        closed = binding;
+                        (0, 0)
+                    }
+                    Ok(Destroyed::Pending {
+                        binding,
+                        unfinished,
+                    }) => {
+                        closed = binding;
+                        (1, unfinished)
+                    }
+                    Ok(Destroyed::Kept) => (2, 0),
+                    Err(_) => (3, 0),
+                };
+                klog::record(
+                    b"HwQDel",
+                    u64::from(w.handle),
+                    code,
+                    u64::from(unfinished),
+                    wddm_state.hwq.in_use() as u64,
+                );
+            } else {
+                let _ = wddm_state.destroy_hw_queue(w.handle);
+            }
         }
         // Lock order: the firmware lock is never taken under the state lock.
         if closed != 0 && unsafe { !(*ctx).hw_exec.is_null() } {

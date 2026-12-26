@@ -3014,8 +3014,7 @@ impl HwExecManager {
         // A member slot nothing else of the context is waiting for. The
         // producer's slot is never taken.
         let slot = (0..GP_PRODUCER).rev().find(|&s| {
-            ch.siblings[s].chan_handle == 0
-                && (ch.lazy_pending | ch.lazy_failed) & (2 << s) == 0
+            ch.siblings[s].chan_handle == 0 && (ch.lazy_pending | ch.lazy_failed) & (2 << s) == 0
         })?;
         if !usable || !entries.is_power_of_two() || ring_va == 0 || ring_va & 0xfff != 0 {
             return None;
@@ -3096,6 +3095,23 @@ impl HwExecManager {
         }
     }
 
+    /// Whether [`Self::kick_queue_ring`] would write. A submission that
+    /// names several channels is checked whole before its first write.
+    pub fn can_kick_queue_ring(&self, ch_idx: usize, slot: usize, put: u32) -> bool {
+        let Some(ch) = self.channels.get(ch_idx) else {
+            return false;
+        };
+        if !ch.in_use || !ch.ready || ch.orphan || ch.stuck || slot >= GP_PRODUCER {
+            return false;
+        }
+        let sib = &ch.siblings[slot];
+        sib.ready
+            && sib.user_ring != 0
+            && put < sib.user_ring
+            && sib.work_submit_token != 0
+            && sib.userd_dma.is_some()
+    }
+
     /// The whole of a hardware-queue submission on the driver's side
     /// (READ in 621.47): the new put index to USERD `+8Ch`, then the
     /// channel's token to the doorbell. User mode has written the ring.
@@ -3109,16 +3125,10 @@ impl HwExecManager {
         slot: usize,
         put: u32,
     ) -> bool {
-        let Some(ch) = self.channels.get_mut(ch_idx) else {
-            return false;
-        };
-        if !ch.in_use || !ch.ready || ch.orphan || ch.stuck || slot >= GP_PRODUCER {
+        if !self.can_kick_queue_ring(ch_idx, slot, put) {
             return false;
         }
-        let sib = &mut ch.siblings[slot];
-        if !sib.ready || sib.user_ring == 0 || put >= sib.user_ring || sib.work_submit_token == 0 {
-            return false;
-        }
+        let sib = &mut self.channels[ch_idx].siblings[slot];
         let Some(userd) = sib.userd_dma.as_mut() else {
             return false;
         };
