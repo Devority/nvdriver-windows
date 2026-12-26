@@ -6,6 +6,7 @@ pub mod controller;
 pub mod copy;
 pub mod dependency;
 pub mod dpc;
+pub mod focus;
 pub mod geometry;
 pub mod indexed;
 pub mod indices;
