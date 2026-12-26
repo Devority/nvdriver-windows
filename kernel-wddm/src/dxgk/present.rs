@@ -132,7 +132,8 @@ pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
 ///
 /// Only a plain copy between two allocations: 621.47 1419117d0 turns the other
 /// flags it reads into a different request, and 0xc7 bytes of library data can
-/// override the surfaces (141917cbc..d49). Those are refused before anything is written.
+/// override the surfaces (141917cbc..d49). Unproven multipass flags, empty
+/// copies, shared backing and overlapping GPU ranges are also refused.
 ///
 /// # Safety
 /// The arguments of `DxgkDdiPresentToHwQueue`, at PASSIVE_LEVEL, for the live `queue`.
@@ -147,6 +148,9 @@ pub(super) unsafe fn present_to_queue(queue: &WddmHwQueueWrapper, args: Pvoid) -
     let a = &mut q.present;
     if !queue.tracked
         || a.flags != BLT
+        || a.part_count == 0
+        || a.multipass & !0x1_ffff != 0
+        || (a.multipass & 0x1_ffff) >= a.part_count
         || (q.data_size != 0 && !q.data.is_null() && q.data_size != PLAIN_DATA)
     {
         return NtStatus::NOT_SUPPORTED.raw();
@@ -166,14 +170,24 @@ pub(super) unsafe fn present_to_queue(queue: &WddmHwQueueWrapper, args: Pvoid) -
     };
     // `copy` has read both entries.
     let (from, to) = unsafe { (&*a.allocations.add(SOURCE), &*a.allocations.add(TARGET)) };
-    if from.allocation == to.allocation {
+    let from_backing = unsafe { (*from.allocation.cast::<allocation::Opening>()).backing };
+    let to_backing = unsafe { (*to.allocation.cast::<allocation::Opening>()).backing };
+    let from_size = unsafe { (*from_backing).entry.size };
+    let to_size = unsafe { (*to_backing).entry.size };
+    let (Some(from_end), Some(to_end)) = (
+        from.address.checked_add(from_size),
+        to.address.checked_add(to_size),
+    ) else {
+        return NtStatus::NOT_SUPPORTED.raw();
+    };
+    if from_backing == to_backing
+        || from_size == 0
+        || to_size == 0
+        || (from.address < to_end && to.address < from_end)
+    {
         return NtStatus::NOT_SUPPORTED.raw();
     }
-    let parts = if a.part_count == 0 {
-        &[][..]
-    } else {
-        unsafe { core::slice::from_raw_parts(a.parts, a.part_count as usize) }
-    };
+    let parts = unsafe { core::slice::from_raw_parts(a.parts, a.part_count as usize) };
     let words = unsafe { core::slice::from_raw_parts_mut(a.dma_buffer, a.dma_size as usize / 4) };
     let mut multipass = a.multipass;
     let Some((used, complete)) = copy.write_queue_blt(parts, &mut multipass, words) else {

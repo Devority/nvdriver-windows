@@ -4578,10 +4578,9 @@ fn with_queue_surfaces(node: u32, f: impl FnOnce(&mut WddmHwQueueWrapper, [Pvoid
 #[test]
 fn queue_present_writes_the_blt_its_record_and_the_final_offset() {
     with_queue_surfaces(0, |queue, h| {
-        for parts in [0, 1, 16] {
+        for parts in [1, 16] {
             let mut c = QueuePresentCall::new(h, parts);
             let start = c.args[0];
-            c.set(0x34, 0x1240_0000);
             let want = c.expected(parts, 0, 1024);
             assert_eq!(want.len(), 47 + parts * 10);
             assert_eq!(c.call(from_mut(queue).cast()), 0);
@@ -4620,9 +4619,8 @@ fn queue_present_goes_on_at_the_next_part_in_a_new_buffer() {
             let mut c = QueuePresentCall::new(h, 3);
             let start = c.args[0];
             c.set(8, room * 4 + 3);
-            c.set(0x34, 0x1240_0000);
             assert_eq!(c.call(from_mut(queue).cast()), more, "room {room}");
-            assert_eq!(c.arg(0x34), 0x1240_0000 | first, "room {room}");
+            assert_eq!(c.arg(0x34), first, "room {room}");
             let used = if first == 0 { 0 } else { 47 + first * 10 };
             assert_eq!(c.args[0], start + u64::from(used) * 4);
             assert_eq!(c.arg(8), (room - used) * 4 + 3);
@@ -4702,6 +4700,19 @@ fn queue_present_refuses_what_it_cannot_copy_without_a_trace() {
         refused(queue, h, "same address", UNSUPPORTED, &|c| {
             c.places[9] = c.places[5]
         });
+        refused(queue, h, "overlapping ranges", UNSUPPORTED, &|c| {
+            c.places[9] = c.places[5] + 0x1000
+        });
+        refused(queue, h, "overflowing range", UNSUPPORTED, &|c| {
+            c.places[9] = u64::MAX - 0xfff
+        });
+        refused(queue, h, "empty copy", UNSUPPORTED, &|c| c.set(0x5c, 0));
+        refused(queue, h, "unknown multipass flags", UNSUPPORTED, &|c| {
+            c.set(0x34, 0x1240_0000)
+        });
+        refused(queue, h, "completed multipass index", UNSUPPORTED, &|c| {
+            c.set(0x34, 2)
+        });
         refused(queue, h, "part outside", UNSUPPORTED, &|c| {
             c.parts[1] = [0, 8, 9, 12]
         });
@@ -4722,6 +4733,58 @@ fn queue_present_refuses_what_it_cannot_copy_without_a_trace() {
     // The 2D engine is a part of the graphics engine.
     with_queue_surfaces(1, |queue, h| {
         refused(queue, h, "node", UNSUPPORTED, &|_| {});
+    });
+}
+
+#[test]
+fn queue_present_refuses_distinct_openings_of_one_backing() {
+    with_adapter(|ctx| {
+        ctx.access.bind();
+        let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
+        let mut p = private_allocation([1; 3]);
+        for (at, n) in [
+            (0x28, 7u32),
+            (0x30, 64),
+            (0x34, 64),
+            (0x58, 1),
+            (0x6a, 64),
+            (0x10e, 256),
+            (0x112, 0x4000),
+        ] {
+            p[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let a = registered_surface(ctx, &mut p);
+        resolve_to(ctx, a, 0);
+        let mut data = [[0; 0x24a]; 2];
+        let mut items = open_items(&mut data);
+        assert_eq!(try_open(d, &mut items, 0, 0), 0);
+        unsafe { release_allocation_record(ctx, a) };
+        let h = items.map(|i| i.h_device_specific_allocation);
+        assert_ne!(h[0], h[1]);
+        assert_eq!(
+            unsafe { (*h[0].cast::<allocation::Opening>()).backing },
+            unsafe { (*h[1].cast::<allocation::Opening>()).backing }
+        );
+        let mut queue = WddmHwQueueWrapper {
+            adapter: from_mut(ctx),
+            handle: 1,
+            fence_mode: nv_win_core::rmapi::monitored_fence_mode(0),
+            owner: 0x5000,
+            device: 0x1234_5678,
+            node: 0,
+            fence_cpu_va: AtomicU64::new(0),
+            fence_gpu_va: AtomicU64::new(0),
+            tracked: true,
+        };
+        let mut c = QueuePresentCall::new(h, 1);
+        let args = c.args;
+        assert_eq!(c.call(from_mut(&mut queue).cast()), 0xc000_00bbu32 as i32);
+        assert_eq!(c.args, args);
+        assert!(c.dma.iter().all(|&w| w == 0xcdcd_cdcd));
+        assert!(c.private.iter().all(|&b| b == 0xcd));
+        try_close(d, &h);
+        assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
+        assert_eq!(crate::host::pool_balance(), 0);
     });
 }
 
