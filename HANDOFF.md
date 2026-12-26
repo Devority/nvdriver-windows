@@ -5,6 +5,14 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 ---
 
 <<<<<<< HEAD
+## 2026-12-26 · Hardware queues, third piece: a channel for a queue with a user-mode ring, and the put + doorbell write (trial build 20.0.16.2635, host work only)
+
+Issue #153, branch `perf/hwqueue-ddis`. **Nothing here has run on a card or in the VM.** Facts `[D]` from two static reads of stock 621.47 on 2026-12-26 (channel allocation, the two controls, the submit; USERD source).
+
+- `Trial\HwQueues` bit 2 (new, needs bit 0): `DxgkDdiCreateHwQueue` for a record with a user-mode ring opens one more member of the context's channel group through the code that builds the group's other members (`alloc_gr0_siblings`), with block `+08h` = the ring's GPU address and `+10h` = its bytes / 8 `[D]`, then the token (`C36F0108h`) `[D]`; record `HwQChan` / `HwQChFail`. The submit writes the put index to USERD `+8Ch` and the token to the doorbell for each channel the user record names `[D]`, only for a queue of the same context with exactly that ring; no GPFIFO entry, no fence, no object binding is written on such a ring. Earlier work is settled from the value read at the queue's progress fence.
+- Where it differs from stock, each a boundary: USERD is the driver's own page (stock: a per-GPU pool slot reserved with the ring's allocation, handle `FF00A000h` + slot in block `+24h`, offset in `+48h`); the channel id told to user mode is the token's low word (stock: control `0080170Dh`); group id and usable entries of the reply are not derived; the member is released with its context's group, not at queue destroy; the kick takes the firmware lock (stock: a per-node spin lock).
+- Bit 1 (advertise) now needs bits 0 and 2 and is **not safe to set on a card yet**: Windows is not asked whether the feature is enabled, the node list is the one of the mode off, and user mode would send the context record of the mode on. With bit 0 alone, or the value absent, nothing new is reached.
+
 ## 2026-12-26 · Hardware queues, second piece: the stock records and rules, still off by default (trial build 20.0.16.2630, host work only)
 
 Issue #153, branch `perf/hwqueue-ddis` (merged with main). Nothing here has run on a card or in the VM. Facts are from the stock 621.47 comparison on the RTX 5090 of 2026-12-26 (static reads `[D]`, captures on stock with hardware scheduling on and off `[T]`).

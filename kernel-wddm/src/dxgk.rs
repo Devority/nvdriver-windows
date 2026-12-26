@@ -616,6 +616,8 @@ struct WddmHwQueueWrapper {
     /// `handle` is a handle of `WddmState::hwq` (`Trial\HwQueues`), not of
     /// the old queue model. Fixed at creation.
     tracked: bool,
+    /// The fence Dxgkrnl made for a tracked queue: read, never written.
+    progress_cpu_va: usize,
 }
 
 /// Subset of WDDM `DXGK_START_INFO` handed to `DxgkDdiStartDevice`.
@@ -6302,9 +6304,114 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         (*w).fence_cpu_va = AtomicU64::new(0);
         (*w).fence_gpu_va = AtomicU64::new(0);
         (*w).tracked = tracked;
+        (*w).progress_cpu_va = if tracked {
+            arg.hw_queue_progress_fence_cpu_va as usize
+        } else {
+            0
+        };
         arg.h_hw_queue = raw;
     }
+    if let Some(r) = request.filter(|r| r.user_ring() && hwq::binding_enabled()) {
+        // A failure leaves the queue without a channel: its submissions
+        // are refused, as before.
+        unsafe { bind_queue_ring(ctx, cw.handle, handle, &r, arg) };
+    }
     NtStatus::SUCCESS.raw()
+}
+
+/// Give a tracked queue with a user-mode ring its channel
+/// (`Trial\HwQueues` bit 2) and tell user mode about it in the record.
+/// Passive level; lock order firmware lock, then state lock.
+#[inline(never)]
+unsafe fn bind_queue_ring(
+    ctx: *mut WddmAdapterContext,
+    context: u32,
+    handle: u32,
+    request: &nv_win_core::scheduler::hw_queue_wire::QueueRequest,
+    arg: &mut DxgkArgCreateHwQueue,
+) {
+    use nv_win_core::scheduler::hw_queue_wire::{write_queue_reply, QueueReply};
+    let Some(entries) = request.ring_entries() else {
+        return;
+    };
+    if unsafe { (*ctx).hw_exec.is_null() || (*ctx).gsp_session.is_null() } {
+        return;
+    }
+    let opened = {
+        let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ctx).gsp_lock });
+        let hw = unsafe { &mut *(*ctx).hw_exec };
+        let gsp = unsafe { &mut *(*ctx).gsp_session };
+        hw.find_channel(context).and_then(|ch| {
+            let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
+            unsafe { hw.open_queue_ring(Some(gsp), bar0, ch, request.ring_va, entries) }
+                .map(|(slot, token)| (ch, slot, token))
+        })
+    };
+    let Some((ch, slot, token)) = opened else {
+        return;
+    };
+    let bound = {
+        let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+        let table = unsafe { &mut (*(&raw mut (*ctx).wddm_state)).hwq };
+        table.bind(handle, hwq::binding(ch, slot))
+    };
+    if bound != nv_win_abi::NvStatus::OK {
+        let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ctx).gsp_lock });
+        unsafe { (&mut *(*ctx).hw_exec).close_queue_ring(ch, slot) };
+        return;
+    }
+    // The fields whose meaning is established. The channel id is the
+    // token's low word (INFERRED); group id and usable entries are not
+    // derived from stock yet (see `hwq`).
+    if !arg.p_private_driver_data.is_null() {
+        let data = unsafe {
+            core::slice::from_raw_parts_mut(
+                arg.p_private_driver_data.cast::<u8>(),
+                arg.private_driver_data_size as usize,
+            )
+        };
+        let _ = write_queue_reply(
+            data,
+            &QueueReply {
+                queue_id: u64::from(handle),
+                group_id: 0,
+                channel_id: token & 0xffff,
+                usable_entries: entries - 1,
+            },
+        );
+    }
+}
+
+/// Write put and ring the doorbell for every channel a user submission
+/// names. A kick is written only for a queue of the same context with
+/// exactly the ring it names; the first that is not ends the call.
+#[inline(never)]
+unsafe fn kick_queue_rings(
+    ctx: *mut WddmAdapterContext,
+    own: u32,
+    submission: &nv_win_core::scheduler::hw_queue_wire::Submission,
+) -> nv_win_abi::NvStatus {
+    use nv_win_abi::NvStatus;
+    let (ch, slot) = hwq::binding_parts(own);
+    if unsafe { (*ctx).hw_exec.is_null() } {
+        return NvStatus::GPU_IS_LOST;
+    }
+    let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ctx).gsp_lock });
+    let hw = unsafe { &mut *(*ctx).hw_exec };
+    let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
+    for (i, kick) in submission.kicks().enumerate() {
+        let found = hw.find_queue_ring(ch, kick.channel_id, kick.ring_va, kick.entries);
+        // The first kick is the queue's own.
+        let ok = match found {
+            Some(s) if i != 0 || s == slot => unsafe { hw.kick_queue_ring(bar0, ch, s, kick.put) },
+            _ => false,
+        };
+        if !ok {
+            // Stock answers a dead channel or a bad record this way.
+            return NvStatus::INVALID_ARGUMENT;
+        }
+    }
+    NvStatus::OK
 }
 
 unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStatusRaw {
@@ -6314,15 +6421,26 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
     let w = unsafe { &*h_hw_queue.cast::<WddmHwQueueWrapper>() };
     if !w.adapter.is_null() {
         let ctx = w.adapter;
+        let mut closed = 0u32;
+        {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
         if w.tracked {
             use nv_win_core::scheduler::hw_queue::Destroyed;
-            // No queue is bound to a channel yet (see `hwq`), so there is
-            // nothing to stop or release here; the result is logged.
+            // Stock never waits here. A bound queue's member is closed
+            // below; its channel goes with the context's group.
             let (code, unfinished) = match wddm_state.hwq.destroy(w.handle) {
-                Ok(Destroyed::Idle { .. }) => (0, 0),
-                Ok(Destroyed::Pending { unfinished, .. }) => (1, unfinished),
+                Ok(Destroyed::Idle { binding }) => {
+                    closed = binding;
+                    (0, 0)
+                }
+                Ok(Destroyed::Pending {
+                    binding,
+                    unfinished,
+                }) => {
+                    closed = binding;
+                    (1, unfinished)
+                }
                 Ok(Destroyed::Kept) => (2, 0),
                 Err(_) => (3, 0),
             };
@@ -6335,6 +6453,13 @@ unsafe extern "system" fn dxgk_ddi_destroy_hw_queue(h_hw_queue: Pvoid) -> NtStat
             );
         } else {
             let _ = wddm_state.destroy_hw_queue(w.handle);
+        }
+        }
+        // Lock order: the firmware lock is never taken under the state lock.
+        if closed != 0 && unsafe { !(*ctx).hw_exec.is_null() } {
+            let (ch, slot) = hwq::binding_parts(closed);
+            let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ctx).gsp_lock });
+            unsafe { (&mut *(*ctx).hw_exec).close_queue_ring(ch, slot) };
         }
     }
     unsafe { ExFreePoolWithTag(h_hw_queue, NVWIN_POOL_TAG) };
@@ -6365,7 +6490,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
     }
     let hwq_h = hwq.handle;
     if hwq.tracked {
-        return unsafe { submit_to_tracked_queue(ctx, hwq_h, arg) };
+        return unsafe { submit_to_tracked_queue(ctx, hwq_h, hwq.progress_cpu_va, arg) };
     }
     let family = unsafe { (&raw const (*ctx).adapter.identity).read() }
         .map_or(ArchFamily::Blackwell2, |id| id.arch_family);
@@ -6391,16 +6516,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
 
 /// `DxgkDdiSubmitCommandToHwQueue` for a queue of `WddmState::hwq`
 /// (`Trial\HwQueues`). The table checks the queue and the order of the
-/// progress values. Nothing is written to the GPU here.
-///
-/// BOUNDARY: no queue is bound to a channel, because the RM objects of a
-/// stock hardware queue and the way its progress fence is written are not
-/// read yet. `accept` therefore refuses with "not supported". Should a
-/// binding ever be present without the submission code, the accepted value
-/// is taken back, so the table never claims work that did not start.
+/// progress values. For a queue with a channel (`Trial\HwQueues` bit 2)
+/// the put index and the doorbell are written for each channel the user
+/// submission names, as stock does (READ in 621.47); the ring's entries
+/// and the release of the progress fence are user mode's. A queue without
+/// a channel is refused with "not supported" before any write, and a
+/// submission that was not kicked is taken back from the table.
 unsafe fn submit_to_tracked_queue(
     ctx: *mut WddmAdapterContext,
     handle: u32,
+    fence_cpu_va: usize,
     arg: &DxgkArgSubmitCommandToHwQueue,
 ) -> NtStatusRaw {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
@@ -6408,14 +6533,30 @@ unsafe fn submit_to_tracked_queue(
     let status = {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let table = unsafe { &mut (*(&raw mut (*ctx).wddm_state)).hwq };
-        let previous = table.submitted(handle);
-        match table.accept(handle, progress) {
-            Ok(_binding) => {
-                table.retract(handle, progress, previous);
-                nv_win_abi::NvStatus::NOT_SUPPORTED
-            }
-            Err(e) => e,
+        // What user mode has released so far settles the earlier work.
+        if fence_cpu_va != 0 {
+            let seen = unsafe { core::ptr::read_volatile(fence_cpu_va as *const u64) };
+            table.observed(handle, seen);
         }
+        let previous = table.submitted(handle);
+        table.accept(handle, progress).map(|b| (b, previous))
+    };
+    let status = match status {
+        Ok((binding, previous)) => {
+            let kicked = match unsafe { hwq::submission(arg) } {
+                Ok(s) if s.gp_count == 0 => unsafe { kick_queue_rings(ctx, binding, &s) },
+                // A list the kernel is to write: not this form.
+                Ok(_) => nv_win_abi::NvStatus::NOT_SUPPORTED,
+                Err(e) => e,
+            };
+            if kicked != nv_win_abi::NvStatus::OK {
+                let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
+                let table = unsafe { &mut (*(&raw mut (*ctx).wddm_state)).hwq };
+                table.retract(handle, progress, previous);
+            }
+            kicked
+        }
+        Err(e) => e,
     };
     let logged = LOGGED.fetch_add(1, Ordering::Relaxed);
     if logged < 16 {

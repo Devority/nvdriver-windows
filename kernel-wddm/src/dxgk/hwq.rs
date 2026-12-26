@@ -6,8 +6,10 @@
 //! `DxgkDdiSubmitCommandToHwQueue` keep their queues in
 //! `nv_win_core::scheduler::hw_queue::Table` and log what Dxgkrnl passes.
 //! Bit 1: node 0 reports `ContextSchedulingSupported` in its metadata, which
-//! is what makes Dxgkrnl create hardware queues. It is IGNORED while
-//! [`SUBMIT_READY`] is false.
+//! is what makes Dxgkrnl create hardware queues. It is ignored unless bits
+//! 0 and 2 are set too, and it is not yet safe to set on a card (below).
+//! Bit 2: a tracked queue with a user-mode ring gets a channel; its
+//! submissions write the put index and the doorbell.
 //!
 //! What stock does is known now (621.47 on GB202, 2026-12-26; the records
 //! and rules are in `nv_win_core::scheduler::hw_queue_wire`): one channel
@@ -15,18 +17,21 @@
 //! mode, and a submit that writes only the channel's put index and the
 //! doorbell. The queue DDIs validate and log those records here.
 //!
-//! BOUNDARY (still not written, so no queue is bound and a submission to a
-//! tracked queue is refused before any register is written):
-//! - the channel of a queue with a ring at a user-mode GPU address, and the
-//!   put / doorbell write of the submit;
-//! - four reply fields of the queue record whose meaning is only inferred
-//!   (`+5Ch`, `+78h`, `+7Ch`, `+84h`);
-//! - the node list of the mode (no compute or clone nodes; compute work
-//!   goes to node 0) and the second context format user mode then sends;
+//! BOUNDARY (not written; each keeps bit 1 unsafe on a card):
 //! - asking Windows whether the feature is enabled
 //!   (`DxgkCbIsFeatureEnabled(0)`), without which no node may report it;
-//! - `DxgkDdiResetHwEngine` / `DxgkDdiResumeHwEngine` and the type 0Ch
-//!   fault report.
+//! - the node list of the mode (no compute or clone nodes; compute work
+//!   goes to node 0) and the context record user mode then sends;
+//! - USERD from the per-GPU pool as stock does it (here: the driver's own
+//!   page), the hardware channel id from the firmware (here: the token's
+//!   low word), the group id and the usable-entries value of the reply,
+//!   and four reply fields whose meaning to user mode is not known
+//!   (`+5Ch`, `+78h`, `+7Ch`, `+84h`);
+//! - the type 0Bh notification for the node (`intr::set_hw_nodes`), the
+//!   release of a queue's channel at destroy, `DxgkDdiResetHwEngine` /
+//!   `DxgkDdiResumeHwEngine` and the type 0Ch fault report;
+//! - the kick takes the firmware lock; stock kicks under a per-node
+//!   spin lock.
 #[cfg(not(test))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -60,11 +65,30 @@ fn set_mode(mode: u32) {
 
 pub(crate) const TRACK: u32 = 1;
 pub(crate) const ADVERTISE: u32 = 2;
+/// Bit 2: a tracked queue with a user-mode ring gets a channel in its
+/// context's group, and its submissions write put and the doorbell.
+pub(crate) const BIND: u32 = 4;
 
-/// False until a queue can be bound to a channel and its progress fence
-/// written as stock does. While false the driver never tells Dxgkrnl that
-/// a node takes hardware queues, whatever the registry says.
-pub(crate) const SUBMIT_READY: bool = false;
+/// What a bound queue's table binding says: the executor's channel slot
+/// of the context and the member slot of the queue in it.
+pub(crate) const fn binding(channel: usize, member: usize) -> u32 {
+    0x8000_0000 | (channel as u32 & 0xffff) << 8 | member as u32 & 0xff
+}
+pub(crate) const fn binding_parts(binding: u32) -> (usize, usize) {
+    ((binding >> 8 & 0xffff) as usize, (binding & 0xff) as usize)
+}
+
+/// Queues get channels.
+pub(crate) fn binding_enabled() -> bool {
+    mode() & (TRACK | BIND) == TRACK | BIND
+}
+
+/// A queue with a user-mode ring can be given a channel and kicked
+/// (`BIND`). Advertising still needs all three bits, and is NOT yet safe
+/// to set on a card: Windows is not asked whether the feature is enabled,
+/// the node list is the one of the mode off, and user mode will send the
+/// context record of the mode on, which this driver does not read yet.
+pub(crate) const SUBMIT_READY: bool = true;
 
 /// The node whose queues become hardware queues: the 3D engine's first
 /// node. READ in 621.47 (`HANDOFF.md`, 2026-12-24): with hardware
@@ -73,7 +97,7 @@ pub(crate) const SUBMIT_READY: bool = false;
 pub(crate) const NODE: u32 = 0;
 
 pub(crate) fn configure(value: Option<u32>) -> u32 {
-    let mode = value.unwrap_or(0) & (TRACK | ADVERTISE);
+    let mode = value.unwrap_or(0) & (TRACK | ADVERTISE | BIND);
     set_mode(mode);
     mode
 }
@@ -91,7 +115,7 @@ pub(crate) fn advertised(node: u32) -> bool {
 /// Advertising without tracking would send Dxgkrnl to the old model of the
 /// queue DDIs, so it needs both bits.
 pub(crate) const fn advertised_in(mode: u32, ready: bool, node: u32) -> bool {
-    ready && node == NODE && mode & (TRACK | ADVERTISE) == TRACK | ADVERTISE
+    ready && node == NODE && mode & (TRACK | ADVERTISE | BIND) == TRACK | ADVERTISE | BIND
 }
 
 /// The user-mode record of `DxgkDdiCreateHwQueue`, validated as stock

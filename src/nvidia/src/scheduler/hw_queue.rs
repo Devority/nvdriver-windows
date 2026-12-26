@@ -273,6 +273,25 @@ impl Table {
         })
     }
 
+    /// The value read at the queue's progress fence. With hardware
+    /// queues the user-mode driver releases the fence itself, also with
+    /// values between two submissions, so everything accepted up to
+    /// `value` is finished. Returns how many submissions that settled.
+    pub fn observed(&mut self, handle: u32, value: u64) -> u32 {
+        let Some(q) = self.find(handle) else { return 0 };
+        let live = q.in_flight as usize;
+        let done = q.pending[..live]
+            .iter()
+            .take_while(|&&v| v <= value)
+            .count();
+        if done != 0 {
+            q.completed = q.pending[done - 1];
+            q.pending.copy_within(done..live, 0);
+            q.in_flight = (live - done) as u32;
+        }
+        done as u32
+    }
+
     pub fn in_flight(&self, handle: u32) -> u32 {
         self.queues
             .iter()
@@ -434,6 +453,24 @@ mod tests {
         }
         assert_eq!(t.create(1, 3), Err(NvStatus::INSUFFICIENT_RESOURCES));
         assert_eq!(t.in_use(), CAPACITY);
+    }
+
+    #[test]
+    fn a_fence_value_settles_everything_up_to_it() {
+        let mut t = Table::new();
+        let q = t.create(1, 0).unwrap();
+        assert_eq!(t.bind(q, 5), NvStatus::OK);
+        for v in [9, 11, 15] {
+            t.accept(q, v).unwrap();
+        }
+        assert_eq!(t.observed(q, 8), 0);
+        // 12 lies between two submissions: 9 and 11 are finished.
+        assert_eq!(t.observed(q, 12), 2);
+        assert_eq!(t.in_flight(q), 1);
+        assert_eq!(t.observed(q, 12), 0);
+        assert_eq!(t.observed(q, u64::MAX), 1);
+        assert_eq!(t.in_flight(q), 0);
+        assert_eq!(t.observed(77, 1), 0);
     }
 
     #[test]
