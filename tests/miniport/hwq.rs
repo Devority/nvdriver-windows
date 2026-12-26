@@ -320,10 +320,9 @@ fn busy_queue(ctx: &mut WddmAdapterContext, node: u32) -> u32 {
     handle
 }
 
-/// An engine reset takes the work of that node's queues, a timeout reset
-/// that of all of them.
+/// Until invalidation and release are proved, resets must preserve the work.
 #[test]
-fn resets_drop_the_work_in_flight() {
+fn resets_refuse_while_hardware_queues_exist() {
     with_adapter(Some(TRACK), |ctx| {
         ctx.adapter.lifecycle = nv_win_core::gpu::AdapterLifecycle::Started;
         ctx.access.bind();
@@ -332,16 +331,15 @@ fn resets_drop_the_work_in_flight() {
         let mut arg = [NODE, 0, 0];
         let status =
             unsafe { dxgk_ddi_reset_engine(from_mut(ctx).cast(), arg.as_mut_ptr().cast()) };
-        assert_eq!(status, 0);
-        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 0);
+        assert_ne!(status, 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 1);
         assert_eq!(ctx.wddm_state.hwq.in_flight(b), 1);
-        let a = busy_queue(ctx, NODE);
-        assert_eq!(
+        assert_ne!(
             unsafe { dxgk_ddi_reset_from_timeout(from_mut(ctx).cast()) },
             0
         );
-        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 0);
-        assert_eq!(ctx.wddm_state.hwq.in_flight(b), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(a), 1);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(b), 1);
     });
 }
 
