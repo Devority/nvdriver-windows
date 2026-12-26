@@ -31,6 +31,16 @@ pub const GPU_RECOVERY_ACTION: u32 = 0x2080_01b2;
 /// `NV2080_CTRL_CMD_GPU_GET_NVENC_SW_SESSION_INFO`, 16 bytes: entry count, padding, user
 /// pointer. MEASURED on 621.47 with no software encoder session: OK, count 0 (#280).
 pub const NVENC_SW_SESSION_INFO: u32 = 0x2080_016e;
+/// `NV2080_CTRL_GPU_NVENC_SW_SESSION_INFO` entry size (32 bytes) and stock 1 MiB user-copy
+/// cap (`_nv026822rm` / `_nv054260rm`, `0x10_0000 / 32 = 0x8000` entries).
+pub const NVENC_SW_SESSION_ENTRY_BYTES: u32 = 32;
+pub const NVENC_SW_SESSION_MAX_ENTRIES: u32 = (1 << 20) / NVENC_SW_SESSION_ENTRY_BYTES;
+
+/// Stock user-mode embedded-list check (`_nv026822rm` / `_nv054260rm`): rejects a count without
+/// a buffer, a buffer without a count, or more than 1 MiB of 32-byte entries.
+pub const fn nvenc_session_list_refused(count: u32, list_ptr: u64) -> bool {
+    (count == 0) != (list_ptr == 0) || count > NVENC_SW_SESSION_MAX_ENTRIES
+}
 /// `NV2080_CTRL_CMD_GPU_GET_GPU_FABRIC_PROBE_INFO`, 0x140 bytes on R620. A host control
 /// (READ, 620 source: no route to the firmware). MEASURED on 621.47: OK, all zero (probe
 /// state "unsupported") (#280). The firmware refuses it with `0x56`.
@@ -41,6 +51,16 @@ pub const FABRIC_PROBE_INFO_SIZE: usize = 0x140;
 /// `0x56`. Answered here for GB202 only; other chips keep their path (#280, #233).
 pub const NVLINK_CAPS: u32 = 0x2080_3001;
 pub const NVLINK_CAPS_SIZE_620: usize = 0x40;
+/// `NV2080_CTRL_CMD_NVLINK_GET_LOCAL_DEVICE_INFO` (`0x2080_3088`, 56 B = `0x38` B).
+/// Host-RM control (`flags = 0x8`, never routed to GSP-RM; `kernel_nvlinkapi.c:475-520`):
+/// fills `localDeviceInfo` with PCI BDF, `pciDeviceId`, `deviceType = GPU (2)`,
+/// `deviceIdFlags = PCI (1)` when `pciDeviceId != 0`, and `fabricRecoveryStatusMask = 0`,
+/// then returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when `pKernelNvlink == NULL`.
+/// MEASURED on GB202 with 621.47 (`#297`): returns `0x56` with the reply populated.
+pub const NVLINK_LOCAL_DEVICE_INFO: u32 = 0x2080_3088;
+pub const NVLINK_LOCAL_DEVICE_INFO_SIZE: usize = 0x38;
+pub const NVLINK_DEVICE_ID_FLAGS_PCI: u32 = 1;
+pub const NVLINK_DEVICE_TYPE_GPU: u64 = 2;
 /// Licence query of class `0x2081`, 0x560 bytes. MEASURED on 621.47 with an all-zero
 /// request: OK, all zero. Sent by NVML on every start (44 times in the capture) (#280).
 pub const LICENSE_QUERY: u32 = 0x2081_0108;
@@ -128,8 +148,11 @@ pub fn keeps_local(cmd: u32) -> bool {
             | TIMER_GET_TIME
             | GPU_RECOVERY_ACTION
             | FABRIC_PROBE_INFO
+            | NVLINK_LOCAL_DEVICE_INFO
             | CONF_COMPUTE_GET_CAPS
             | CONF_COMPUTE_GET_GPUS_STATE
+            | super::pid_info::CMD_GET_PIDS
+            | super::pid_info::CMD_GET_PID_INFO
     ) || is_test_only(cmd)
 }
 
@@ -168,6 +191,19 @@ pub struct Host {
     pub hcc_capable: bool,
     /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from firmware `RECOVERY_ACTION` events.
     pub recovery_action: u32,
+    /// PCI domain (segment) number for host-RM local device queries (`0x2080_3088`).
+    pub pci_domain: u32,
+    /// PCI bus number (`0..=255`).
+    pub pci_bus: u16,
+    /// PCI device (slot) number (`0..=31`).
+    pub pci_device: u16,
+    /// PCI config dword 0 (`(device_id << 16) | vendor_id`), or `0` when unknown.
+    pub pci_device_id: u32,
+    /// True when the control was issued by a user RM client (`h_client != 0`), enabling stock
+    /// parameter-copy embedded-list validation (`_nv026822rm` / `_nv054260rm`).
+    pub user_caller: bool,
+    /// True when any live `NVA0BC_NVENC_SW_SESSION` (`0xa0bc`) object is allocated on this GPU.
+    pub has_active_nvenc_session: bool,
 }
 
 /// 100 ns intervals between 1601-01-01 and 1970-01-01.
@@ -214,11 +250,27 @@ pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> 
         }
         (GPU_RECOVERY_ACTION, _) => INVALID_PARAM_STRUCT,
         (NVENC_SW_SESSION_INFO, 16) => {
-            // No software encoder session is tracked: the count is 0 and the caller's
-            // table is not written.
+            if host.user_caller {
+                let count = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                let list_ptr = u64::from_le_bytes([
+                    params[8], params[9], params[10], params[11], params[12], params[13],
+                    params[14], params[15],
+                ]);
+                if nvenc_session_list_refused(count, list_ptr) {
+                    return Some(NvStatus::INVALID_ARGUMENT);
+                }
+            }
+            // Active `0xa0bc` sessions cannot be enumerated yet: refuse instead of
+            // misreporting zero active encoder sessions.
+            if host.has_active_nvenc_session {
+                return Some(NvStatus::NOT_SUPPORTED);
+            }
+            // Stock `_nv057827rm` writes only `sessionCount = 0` for an empty list,
+            // leaving padding and the caller's pointer untouched.
             params[..4].fill(0);
             NvStatus::OK
         }
+        (NVENC_SW_SESSION_INFO, _) => INVALID_PARAM_STRUCT,
         (FABRIC_PROBE_INFO, FABRIC_PROBE_INFO_SIZE) => {
             params.fill(0);
             NvStatus::OK
@@ -228,6 +280,24 @@ pub fn answer_with(cmd: u32, params: &mut [u8], host: Host) -> Option<NvStatus> 
             params.fill(0);
             NvStatus::OK
         }
+        (NVLINK_LOCAL_DEVICE_INFO, NVLINK_LOCAL_DEVICE_INFO_SIZE) => {
+            // `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (`kernel_nvlinkapi.c:475-520`):
+            // fills PCI BDF, `pciDeviceId`, `deviceType = GPU`, `deviceIdFlags = PCI` when
+            // `pciDeviceId != 0`, and `fabricRecoveryStatusMask = 0`, then returns
+            // `NV_ERR_NOT_SUPPORTED` (`0x56`) when `pKernelNvlink == NULL` (#297).
+            if host.pci_device_id != 0 {
+                params[0x00..0x04].copy_from_slice(&NVLINK_DEVICE_ID_FLAGS_PCI.to_le_bytes());
+            }
+            params[0x04..0x08].copy_from_slice(&host.pci_domain.to_le_bytes());
+            params[0x08..0x0a].copy_from_slice(&host.pci_bus.to_le_bytes());
+            params[0x0a..0x0c].copy_from_slice(&host.pci_device.to_le_bytes());
+            params[0x0c..0x0e].copy_from_slice(&0u16.to_le_bytes());
+            params[0x10..0x14].copy_from_slice(&host.pci_device_id.to_le_bytes());
+            params[0x18..0x20].copy_from_slice(&NVLINK_DEVICE_TYPE_GPU.to_le_bytes());
+            params[0x30..0x34].copy_from_slice(&0u32.to_le_bytes());
+            NvStatus::NOT_SUPPORTED
+        }
+        (NVLINK_LOCAL_DEVICE_INFO, _) => INVALID_PARAM_STRUCT,
         (CONF_COMPUTE_GET_CAPS, CONF_COMPUTE_GET_CAPS_SIZE) => {
             params.fill(0);
             if host.hcc_capable {
@@ -740,5 +810,208 @@ mod tests {
             inforom_out,
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
+    }
+
+    #[test]
+    fn nvlink_local_device_info_fills_reply_while_returning_not_supported() {
+        // Host-RM control: never forwarded flat to GSP-RM on R620.
+        assert!(keeps_local(NVLINK_LOCAL_DEVICE_INFO));
+        assert!(!forwards_flat(
+            GspAbiVersion::R620,
+            NVLINK_LOCAL_DEVICE_INFO
+        ));
+
+        // Direct answer_with check: fills PCI BDF, pciDeviceId, deviceType = GPU (2),
+        // deviceIdFlags = PCI (1), fabricRecoveryStatusMask = 0, and leaves UUID & padding intact.
+        let host = Host {
+            pci_domain: 0x0001_0002,
+            pci_bus: 0x07,
+            pci_device: 0x03,
+            pci_device_id: 0x2b85_10de,
+            ..Host::default()
+        };
+        let mut out = [0xaau8; NVLINK_LOCAL_DEVICE_INFO_SIZE];
+        assert_eq!(
+            answer_with(NVLINK_LOCAL_DEVICE_INFO, &mut out, host),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x00..0x04].try_into().unwrap()),
+            NVLINK_DEVICE_ID_FLAGS_PCI
+        );
+        assert_eq!(
+            u32::from_le_bytes(out[0x04..0x08].try_into().unwrap()),
+            0x0001_0002
+        );
+        assert_eq!(
+            u16::from_le_bytes(out[0x08..0x0a].try_into().unwrap()),
+            0x07
+        );
+        assert_eq!(
+            u16::from_le_bytes(out[0x0a..0x0c].try_into().unwrap()),
+            0x03
+        );
+        assert_eq!(u16::from_le_bytes(out[0x0c..0x0e].try_into().unwrap()), 0);
+        assert_eq!(&out[0x0e..0x10], &[0xaa; 2]);
+        assert_eq!(
+            u32::from_le_bytes(out[0x10..0x14].try_into().unwrap()),
+            0x2b85_10de
+        );
+        assert_eq!(&out[0x14..0x18], &[0xaa; 4]);
+        assert_eq!(
+            u64::from_le_bytes(out[0x18..0x20].try_into().unwrap()),
+            NVLINK_DEVICE_TYPE_GPU
+        );
+        assert_eq!(&out[0x20..0x30], &[0xaa; 16]);
+        assert_eq!(u32::from_le_bytes(out[0x30..0x34].try_into().unwrap()), 0);
+        assert_eq!(&out[0x34..0x38], &[0xaa; 4]);
+
+        // Zero pci_device_id leaves deviceIdFlags untouched (stock `if (PCIDeviceID != 0)`).
+        let mut no_pci = [0x55u8; NVLINK_LOCAL_DEVICE_INFO_SIZE];
+        assert_eq!(
+            answer_with(NVLINK_LOCAL_DEVICE_INFO, &mut no_pci, Host::default()),
+            Some(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            u32::from_le_bytes(no_pci[0x00..0x04].try_into().unwrap()),
+            0x5555_5555
+        );
+        assert_eq!(
+            u32::from_le_bytes(no_pci[0x10..0x14].try_into().unwrap()),
+            0
+        );
+
+        // Wrong parameter size returns NV_ERR_INVALID_PARAM_STRUCT (0x3a).
+        assert_eq!(
+            answer_with(NVLINK_LOCAL_DEVICE_INFO, &mut [0u8; 32], host),
+            Some(INVALID_PARAM_STRUCT)
+        );
+
+        // End-to-end RmServer dispatch populates default GB202 PCI ID (0x2b85_10de) and bus 1.
+        let mut server = super::super::RmServer::new();
+        let client = server.alloc_root(0).unwrap();
+        let dev = server.alloc_object(client, client, 0x80, 0x0080).unwrap();
+        let sub = server.alloc_object(client, dev, 0x2080, 0x2080).unwrap();
+        let mut reply = [0u8; NVLINK_LOCAL_DEVICE_INFO_SIZE];
+        assert_eq!(
+            server.dispatch_control_params(None, client, sub, NVLINK_LOCAL_DEVICE_INFO, &mut reply),
+            NvStatus::NOT_SUPPORTED
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply[0x00..0x04].try_into().unwrap()),
+            NVLINK_DEVICE_ID_FLAGS_PCI
+        );
+        assert_eq!(u32::from_le_bytes(reply[0x04..0x08].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(reply[0x08..0x0a].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(reply[0x0a..0x0c].try_into().unwrap()), 0);
+        assert_eq!(u16::from_le_bytes(reply[0x0c..0x0e].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(reply[0x10..0x14].try_into().unwrap()),
+            0x2b85_10de
+        );
+        assert_eq!(
+            u64::from_le_bytes(reply[0x18..0x20].try_into().unwrap()),
+            NVLINK_DEVICE_TYPE_GPU
+        );
+        assert_eq!(u32::from_le_bytes(reply[0x30..0x34].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn nvenc_sw_session_info_validates_list_size_and_live_a0bc_sessions() {
+        // Wrong struct sizes return NV_ERR_INVALID_PARAM_STRUCT (0x3a) untouched.
+        for len in [0usize, 12, 15, 17, 32] {
+            let mut buf = [0x5au8; 32];
+            let before = buf;
+            assert_eq!(
+                answer_with(NVENC_SW_SESSION_INFO, &mut buf[..len], Host::default()),
+                Some(INVALID_PARAM_STRUCT)
+            );
+            assert_eq!(buf, before);
+        }
+
+        let mut server = super::super::RmServer::new();
+        let owner_client = server.with_caller(42, |s| s.alloc_root(0).unwrap());
+        let owner_dev = server
+            .alloc_object(owner_client, owner_client, 0x0080_0001, 0x0080)
+            .unwrap();
+        let owner_sub = server
+            .alloc_object(owner_client, owner_dev, 0x2080_0001, 0x2080)
+            .unwrap();
+
+        let query_client = server.with_caller(99, |s| s.alloc_root(0).unwrap());
+        let query_dev = server
+            .alloc_object(query_client, query_client, 0x0080_0002, 0x0080)
+            .unwrap();
+        let query_sub = server
+            .alloc_object(query_client, query_dev, 0x2080_0002, 0x2080)
+            .unwrap();
+
+        const TABLE: u64 = 0x7fff_1234_0000;
+        let check_all = |server: &mut super::super::RmServer, want_valid: NvStatus| {
+            for (count, ptr, refused) in [
+                (0u32, 0u64, false),
+                (512, TABLE, false),
+                (NVENC_SW_SESSION_MAX_ENTRIES, TABLE, false),
+                (NVENC_SW_SESSION_MAX_ENTRIES + 1, TABLE, true),
+                (u32::MAX, TABLE, true),
+                (u32::MAX, 0, true),
+                (512, 0, true),
+                (0, TABLE, true),
+            ] {
+                let want = if refused {
+                    NvStatus::INVALID_ARGUMENT
+                } else {
+                    want_valid
+                };
+                let mut params = [0xa5u8; 16];
+                params[0..4].copy_from_slice(&count.to_le_bytes());
+                params[8..16].copy_from_slice(&ptr.to_le_bytes());
+                let before = params;
+                let st = server.dispatch_control_params(
+                    None,
+                    query_client,
+                    query_sub,
+                    NVENC_SW_SESSION_INFO,
+                    &mut params,
+                );
+                assert_eq!(st, want, "count={count:#x} ptr={ptr:#x}");
+                assert_eq!(&params[4..16], &before[4..16]);
+                assert_eq!(
+                    u32::from_le_bytes(params[0..4].try_into().unwrap()),
+                    if want == NvStatus::OK { 0 } else { count }
+                );
+            }
+        };
+
+        // No active 0xa0bc sessions -> OK with sessionCount = 0; malformed lists -> 0x1f.
+        check_all(&mut server, NvStatus::OK);
+
+        // Allocate a live NVA0BC_NVENC_SW_SESSION on owner_client -> cross-client query
+        // refuses with NOT_SUPPORTED (while invalid lists still fail with INVALID_ARGUMENT).
+        let session = server
+            .alloc_object(owner_client, owner_sub, 0xa0bc_0001, 0xa0bc)
+            .unwrap();
+        check_all(&mut server, NvStatus::NOT_SUPPORTED);
+
+        // Freeing the 0xa0bc session immediately restores the empty OK reply.
+        assert_eq!(server.free_object(owner_client, session), NvStatus::OK);
+        check_all(&mut server, NvStatus::OK);
+
+        // Process exit releasing a client with an active 0xa0bc also restores the empty reply.
+        let _ = server
+            .alloc_object(owner_client, owner_sub, 0xa0bc_0002, 0xa0bc)
+            .unwrap();
+        check_all(&mut server, NvStatus::NOT_SUPPORTED);
+        assert!(server.release_process_client(42));
+        check_all(&mut server, NvStatus::OK);
+
+        // Kernel caller (h_client == 0) bypasses user-pointer list validation, matching stock.
+        let mut kern = [0xffu8; 16];
+        assert_eq!(
+            server.dispatch_control_params(None, 0, 0, NVENC_SW_SESSION_INFO, &mut kern),
+            NvStatus::OK
+        );
+        assert_eq!(&kern[0..4], &[0; 4]);
+        assert_eq!(&kern[4..16], &[0xffu8; 12]);
     }
 }

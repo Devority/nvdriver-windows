@@ -2,16 +2,23 @@
 //! Mirrors `nvdriver/src/nvidia/src/gpu.rs` for Windows WDDM miniport states.
 
 pub mod ada_tensor_unlock;
+pub mod bringup;
 pub mod chip_arch;
 pub mod clock;
 pub mod cuda_limit;
 pub mod display;
+pub mod dp_aux;
+pub mod dp_dsc;
+pub mod ecc_poison;
+pub mod edp_power;
 pub mod fan_cooler;
 pub mod fault_notice;
 pub mod fb_heap_gmc;
 pub mod firmware_pack;
 pub mod fsp;
 pub mod ga10x_gsp;
+pub mod gp100_inforom;
+pub mod gp102_nonstall;
 pub mod gsp_boot;
 pub mod gsp_clk_offset;
 pub mod gsp_event;
@@ -21,30 +28,54 @@ pub mod gsp_pointer_controls;
 pub mod gsp_queue;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
+pub mod gsp_sleep;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod gsp_transport_r580;
+pub mod hdcp;
+pub mod host_time;
 pub mod hwmon_12vhpwr;
+pub mod inforom;
+pub mod instances;
 pub mod interrupts;
 pub mod intr_table;
 pub mod inventory;
+pub mod maxwell_clock;
+pub mod mig_fabric;
+pub mod mig_partitions;
 pub mod nvlink;
+pub mod nvlink_c2c;
 pub mod oc_watchdog;
 pub mod ofa_nvjpg;
 pub mod pci_cfg;
 pub mod pci_inventory;
 pub mod pre_gsp;
 pub mod prom_vbios;
+pub mod pstate40_table;
+pub mod rc_notify;
+pub mod rc_recovery;
 pub mod rc_watchdog;
 pub mod registers;
 pub mod reply_wait;
+pub mod rm_ctrl_cache;
+pub mod rom_bit;
+pub mod rom_validate;
 pub mod rtd3_pm;
+pub mod sriov_vgpu;
 pub mod start_gate;
 pub mod startup;
 pub mod sync_timeline;
+pub mod telemetry_validity;
 pub mod thermal_channels;
 pub mod thermal_sensor;
+pub mod thermal_vbios_table;
+pub mod thread_timeout;
+pub mod timeout;
+pub mod timer;
+pub mod vbios_voltage_map;
+pub mod vbios_voltage_map_eval;
 pub mod video_falcon;
+pub mod vrr_gsync;
 
 use crate::hardware;
 use chip_arch::{ArchFamily, BootId};
@@ -66,6 +97,38 @@ pub enum AdapterLifecycle {
     Started,
     Stopped,
     Removed,
+}
+
+/// GPU runtime execution variant used by HAL dispatch tables (`Vf`, `PfKernelOnly`, `PfMonolithic`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RuntimeVariant {
+    Vf = 1,
+    PfKernelOnly = 2,
+    PfMonolithic = 3,
+}
+
+impl RuntimeVariant {
+    pub const fn hal_index(self) -> u16 {
+        match self {
+            Self::Vf => 0,
+            Self::PfKernelOnly => 1,
+            Self::PfMonolithic => 2,
+        }
+    }
+}
+
+impl TryFrom<u32> for RuntimeVariant {
+    type Error = NvStatus;
+
+    fn try_from(value: u32) -> Result<Self, NvStatus> {
+        match value {
+            1 => Ok(Self::Vf),
+            2 => Ok(Self::PfKernelOnly),
+            3 => Ok(Self::PfMonolithic),
+            _ => Err(NvStatus::NOT_SUPPORTED),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
