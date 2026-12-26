@@ -446,10 +446,10 @@ fn inline_cuda_limit_on_kernel_issued_handles_is_answered_like_stock() {
     use crate::gsp_session::GspRuntimeSession;
     use crate::pci::MappedBar0;
     use nv_win_abi::wddm::{
-        esc_id, NvlEscapeHeader, PciResourceBar, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
-        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
+        esc_id, NvAdminIoctlHeader, NvlEscapeHeader, PciResourceBar, RmControlInlineHeader,
+        NVL_ESC_CLIENT_SIGNATURE, NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_VERSION_1_2,
     };
-    use nv_win_abi::{NvStatus, Wire};
+    use nv_win_abi::{NvStatus, RmControl, Wire};
     use nv_win_core::gpu::cuda_limit::{
         CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL,
         CMD_PERF_CUDA_LIMIT_SET_CONTROL,
@@ -577,14 +577,60 @@ fn inline_cuda_limit_on_kernel_issued_handles_is_answered_like_stock() {
         assert_eq!(status(&foreign), NvStatus::INVALID_CLIENT.0);
         assert_eq!(gsp.rpc_seq, 2);
 
-        // The process exits with the limit still on: the disable is sent for it.
-        let mut on = request(DEVICE, CMD_PERF_CUDA_LIMIT_SET_CONTROL, 1);
-        send(ctx, &mut on);
-        assert_eq!(status(&on), NvStatus::OK.0);
+        // The pointer form through the control device counts for the requesting
+        // process too: status 0, one firmware request, and the count is that
+        // process's own, so its exit sends the disable.
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControl::SIZE;
+        const PAYLOAD_OFF: usize = NvAdminIoctlHeader::SIZE + NVL_ESC_HEADER_BYTES;
+        const ADMIN_TOTAL: usize = NvAdminIoctlHeader::SIZE + ESC_LEN;
+        let mut value = std::boxed::Box::new([1u8; 1]);
+        let mut admin = [0u8; ADMIN_TOTAL];
+        NvAdminIoctlHeader {
+            adapter_id: 0,
+            flags: 0,
+            escape_size: ESC_LEN as u32,
+        }
+        .encode(&mut admin[..NvAdminIoctlHeader::SIZE])
+        .unwrap();
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ESC_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut admin[NvAdminIoctlHeader::SIZE..PAYLOAD_OFF])
+        .unwrap();
+        RmControl {
+            h_client: CLIENT,
+            h_object: DEVICE,
+            cmd: CMD_PERF_CUDA_LIMIT_SET_CONTROL,
+            flags: 0,
+            params: value.as_mut_ptr() as u64,
+            params_size: 1,
+            status: 0x1234_5678,
+        }
+        .encode(&mut admin[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE])
+        .unwrap();
+        let ctx_ptr = from_mut(ctx);
+        assert_eq!(
+            unsafe { crate::admin::handle_admin_rm_control_nvos54(ctx_ptr, &mut admin) },
+            Ok(ADMIN_TOTAL)
+        );
+        let reply = RmControl::decode(&admin[PAYLOAD_OFF..PAYLOAD_OFF + RmControl::SIZE]).unwrap();
+        assert_eq!(reply.status, NvStatus::OK.0);
         assert_eq!(gsp.rpc_seq, 3);
+        assert!(ctx.rm_server.has_active_cuda_limit());
+        // Another process's exit leaves it; the requester's exit gives it back.
         let p = from_mut(ctx);
         add_adapter(p);
         notify(CUDA_PID, null_mut());
+        assert!(ctx.rm_server.has_active_cuda_limit());
+        assert_eq!(gsp.rpc_seq, 3);
+        notify(u64::from(std::process::id()), null_mut());
         assert!(!ctx.rm_server.has_pending_cuda_limit_disables());
         assert!(!ctx.rm_server.has_active_cuda_limit());
         assert_eq!(gsp.rpc_seq, 4);

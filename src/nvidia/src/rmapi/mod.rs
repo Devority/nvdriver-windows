@@ -932,10 +932,14 @@ impl RmServer {
             if h_object != KERNEL_ISSUED_DEVICE {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
+            if params.len() != crate::gpu::cuda_limit::CUDA_LIMIT_SET_CONTROL_BYTES {
+                return Ok(CudaLimitPlan::CompleteLocally(NvStatus::INVALID_ARGUMENT));
+            }
             match self.kernel_cuda_slot(self.caller) {
                 Some(slot) => MAX_OBJECTS + slot,
-                // No slot left: the request is answered as stock answers it,
-                // without a count and without a firmware request.
+                // No slot left, or no process to own the count (its exit could
+                // never give it back): the request is answered as stock answers
+                // it, without a count and without a firmware request.
                 None => return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK)),
             }
         } else {
@@ -1016,6 +1020,9 @@ impl RmServer {
     }
 
     fn kernel_cuda_slot(&mut self, pid: u64) -> Option<usize> {
+        if pid == 0 {
+            return None;
+        }
         if let Some(i) = self.kernel_cuda.iter().position(|s| s.used && s.pid == pid) {
             return Some(i);
         }
@@ -8389,6 +8396,22 @@ pub(crate) mod tests {
         assert!(!srv.release_process_client(7));
         assert!(srv.has_pending_cuda_limit_disables());
         assert!(srv.kernel_cuda.iter().all(|s| !s.used));
+    }
+
+    #[test]
+    fn kernel_issued_cuda_limit_without_a_calling_process_keeps_no_count() {
+        let mut srv = RmServer::new();
+        let (client, device) = (0xff02_8010, 0xff02_0010);
+        assert_eq!(
+            srv.cuda_limit_plan(client, device, &[1]),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK))
+        );
+        assert_eq!(
+            srv.cuda_limit_plan(client, device, &[]),
+            Ok(CudaLimitPlan::CompleteLocally(NvStatus::INVALID_ARGUMENT))
+        );
+        assert!(srv.kernel_cuda.iter().all(|s| !s.used));
+        assert!(!srv.has_active_cuda_limit());
     }
 
     #[test]
