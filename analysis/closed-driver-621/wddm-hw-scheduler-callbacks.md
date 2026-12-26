@@ -95,6 +95,12 @@ node/engine record at `+0x30`, `+0x38` and `+0x40`. No lock or wait appears
 in that helper itself. The caller's type-5 message and the lifetime of those
 pointers still require analysis.
 
+`141922490` sends the type-5 message through `140e3fb40`. That helper passes
+control `0xcbcb0101` to `140e59ff0`, which builds a request and calls
+`140e5a820`. A failed transport returns `0xc00000bb`; for a type-5 response,
+a zero response status produces `0xc0000001`. The eventual recipient and its
+ordering with respect to buffer writes remain unread.
+
 These are only entry points and effects. The message recipient, log-buffer
 writer and synchronization needed before unmapping the old buffer remain
 unresolved; these notes do not justify registering a callback or enabling
