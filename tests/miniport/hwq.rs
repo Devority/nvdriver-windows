@@ -473,6 +473,21 @@ fn present_on_a_tracked_queue_refuses_an_unimplemented_copy() {
         };
         assert_eq!(status, NOT_SUPPORTED);
         assert_eq!(args, before);
+        assert_eq!(
+            unsafe {
+                crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), core::ptr::null_mut())
+            },
+            0xc000_000du32 as i32
+        );
+        assert_eq!(
+            unsafe {
+                crate::dxgk::dxgk_ddi_present_to_hw_queue(
+                    core::ptr::null_mut(),
+                    args.as_mut_ptr().cast(),
+                )
+            },
+            0xc000_000du32 as i32
+        );
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
 }

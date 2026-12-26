@@ -69,8 +69,13 @@ construction) and `1419900c0`.
 
 - WDK (`DXGKDDI_PRESENTTOHWQUEUE`): copies from a source allocation into a
   DMA buffer for the hardware queue; same `DXGKARG_PRESENT` as
-  `DxgkDdiPresent`. INFERRED: flips (`FlipOnVSyncMmIo`, `FlipCaps` 0x3b) go
-  through `DxgkDdiSetVidPnSourceAddress` and not through this callback.
+  `DxgkDdiPresent`. MMIO flip capabilities do not establish that this callback
+  will never be invoked for other presentation operations.
+- READ: the 621.47 callback inventory identifies `14189ae30`, not
+  `14189b440`, as `DxgkDdiPresentToHwQueue`. At `14189aee7` it loads the
+  context from queue+0x38; at `14189af22`–`14189af35` it calls the context's
+  virtual method at vtable+0xe8 with the context, present arguments and queue.
+  That method's target and its generated BLT commands remain unresolved.
 - READ `140e61790`: with `Flags & 3` (Paging, Present) clear, the private data
   is parsed as user-mode data (`140e63580`); otherwise it is used directly as
   the driver's record, whose type at +0 must be below 6.
@@ -79,9 +84,10 @@ construction) and `1419900c0`.
 
 ## Not read
 
-- The blt methods of `DxgkDdiPresentToHwQueue` (`14189b440`): it calls through
-  object methods (vtable +0x378, then +0x48; `DxgkDdiPresent` at `14188357c`
-  uses +0x1d8 and +0x2a0) whose targets were not resolved.
+- The BLT method reached by `DxgkDdiPresentToHwQueue` (`14189ae30`), including
+  source and destination allocation handling, command encoding, buffer-space
+  checks, continuation and error handling. `14189b440` was previously
+  misidentified as the present callback and is not evidence for this path.
 - Preemption and engine reset for hardware queues, and which progress value is
   reported as lost.
 - The capability (`0xB`) and WDDM version under which hardware queues are
