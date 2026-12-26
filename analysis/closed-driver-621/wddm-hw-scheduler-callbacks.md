@@ -225,3 +225,29 @@ zero count with nonzero fields) recorded exactly: wait on `+0x388`,
 write threshold, CPU address, GPU address, release `+0x388`. The last
 case hit three diagnostics and still stored all fields. Wait and release
 were intercepted; these tests establish ordering within one call only.
+`hw_log::valid_buffer` checks the seven buffer inputs independently of
+adapter selection and publication.
+
+## Outer caller and forced interleaving [A, E]
+
+`140e4bc40` increments its input's `+0x498c` on entry and decrements it
+on exit. It handles pending `+0x4aa8` via `140e4bf50` before the engine
+scan. The list spinlock at `+0x6eb8` is released at `140e4bdaf`, before
+scheduler slots `+0x68` and `+0x78` at `140e4bded` and `140e4be01`.
+Neither the setter nor its wrapper checks that activity counter.
+
+Slot `+0x68` (`140e3eea0`) can call `140e3dae0` to queue work item
+`+0x438` under engine lock `+0x128`. Its callback `14191e310` enters
+`140e3d170`, which uninitializes the item and clears `+0x440` before
+releasing that lock and calling engine slot `+0x50`. This explains the
+teardown wait. It does not cover the separate `+0x78` log scan.
+
+Eight Unicorn probes: three caller cases (absent owner, absent scheduler,
+both present), the worker mutex address, failed try-lock, null ring, and
+two forced overlaps. For the latter, pause after `140e3c109` with index 7
+in the old ring. Run `14191de70` on the same engine with a separate stack,
+either replacing the ring (new index 9) or clearing it. Restore only CPU
+registers and resume at `140e3c110`: `140e3c13d` reads 7 in both cases.
+The old mapping stayed valid. OS locks and indirect calls were intercepted.
+This shows why the two local locks alone are insufficient; it does not
+establish that Windows permits this interleaving.

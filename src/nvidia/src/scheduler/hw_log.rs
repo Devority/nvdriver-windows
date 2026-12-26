@@ -31,6 +31,21 @@ const _: () = {
     assert!(core::mem::offset_of!(Record, kind) == 24);
 };
 
+/// 1418c0868..0929, after adapter and node checks. Read the CPU header
+/// only for a nonzero count with a valid threshold and both addresses.
+/// Passing this check does not authorize retiring the old ring.
+pub fn valid_buffer(
+    count: u32,
+    threshold: u32,
+    gpu_address: u64,
+    cpu_header: Option<&Header>,
+) -> bool {
+    count == 0
+        || (threshold < count
+            && gpu_address != 0
+            && cpu_header.is_some_and(|h| h.count == u64::from(count)))
+}
+
 /// Write one record and return whether the new index reached the threshold.
 /// Invalid or incomplete rings are refused without writing.
 pub fn append(
@@ -66,6 +81,30 @@ pub fn append(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setter_inputs_621() {
+        for (count, threshold, gpu, cpu_count, expected) in [
+            (0, 0, 0, None, true),
+            (0, 7, 1, Some(9), true),
+            (3, 2, 1, Some(3), true),
+            (3, 3, 1, Some(3), false),
+            (3, 0, 1, None, false),
+            (3, 0, 0, Some(3), false),
+            (3, 0, 1, Some((1 << 32) + 3), false),
+        ] {
+            let header = cpu_count.map(|count| Header {
+                index: 0,
+                wraps: 0,
+                count,
+                reserved: [0; 2],
+            });
+            assert_eq!(
+                valid_buffer(count, threshold, gpu, header.as_ref()),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn writes_wraps_and_notifies_like_621() {
