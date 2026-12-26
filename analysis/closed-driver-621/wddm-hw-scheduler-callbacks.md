@@ -155,9 +155,13 @@ it does not call any OS callback.
 
 There is a second CPU writer, `140e3c0c0`, which takes a different
 spinlock at engine `+0x380`, reads the CPU pointer at `+0x3c0`, and writes
-the same ring. The `14191de70` pointer replacement uses mutex `+0x388`,
-not that spinlock. Their surrounding synchronization and GPU or firmware
-writes are not yet established. In particular, the WDK requires the
+the same ring. Three Unicorn probes of `140e3c210..260` with ordinary,
+threshold and overflow-wrap inputs produce the same final bytes and
+indices as the first writer. The second writer stores the timestamp first,
+not last; the model is not a concurrency or store-order proof for this path.
+The `14191de70` pointer replacement uses mutex `+0x388`, not that spinlock.
+Their surrounding synchronization and GPU or firmware writes are not yet
+established. In particular, the WDK requires the
 previous GPU log to receive no further entries once
 `DxgkDdiSetSchedulingLogBuffer` returns; pointer replacement alone is not
 proof of that contract. No log-buffer DDI is registered here.
