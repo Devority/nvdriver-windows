@@ -6,6 +6,7 @@ mod allocation;
 #[cfg(test)]
 mod allocation_tests;
 mod capabilities;
+pub mod caps_v1;
 pub mod channel;
 mod classes;
 mod dma;
@@ -16,9 +17,11 @@ mod identity;
 pub mod memory;
 pub use identity::ControlStorage;
 mod packet;
+pub mod pid_info;
 pub mod process;
 pub mod recovery;
 pub mod runlist;
+pub mod rusd;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
 mod va;
 #[cfg(test)]
@@ -30,12 +33,16 @@ mod virtualization_tests;
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
 
+pub mod brand_caps;
 pub mod controls;
 pub mod cpu;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
+pub mod hdmi_frl;
 pub mod kernel_graphics;
+pub mod l2_layout;
+pub mod r620_translate;
 pub mod set_gate;
 pub mod stock_local;
 pub use controls::fill_gr_info_entries;
@@ -70,6 +77,7 @@ pub mod rm_class {
     pub const NV01_DEVICE_0: u32 = 0x0000_0080;
     pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
     pub const FERMI_VASPACE_A: u32 = 0x0000_90f1;
+    pub const NVA0BC_NVENC_SW_SESSION: u32 = 0x0000_a0bc;
 }
 
 const MAX_CLIENTS: usize = 128;
@@ -114,6 +122,8 @@ struct RmObjectEntry {
     device: va::Device,
     va: Option<va::Reference>,
     memory: Option<memory::objects::Reference>,
+    memory_duped: bool,
+    cuda_limit: crate::gpu::cuda_limit::DeviceCudaLimit,
 }
 
 impl RmObjectEntry {
@@ -132,8 +142,25 @@ impl RmObjectEntry {
             device: va::Device::EMPTY,
             va: None,
             memory: None,
+            memory_duped: false,
+            cuda_limit: crate::gpu::cuda_limit::DeviceCudaLimit::EMPTY,
         }
     }
+}
+
+/// Caller-scoped plan produced by [`RmServer::cuda_limit_plan`] for `0x0080_1909`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaLimitPlan {
+    /// Completed locally on the host without a GSP-RM RPC.
+    CompleteLocally(NvStatus),
+    /// Must forward `wire_cmd` (`0x0080_2009`) to GSP-RM and settle via
+    /// [`RmServer::cuda_limit_reconcile`].
+    Forward {
+        object_index: usize,
+        wire_cmd: u32,
+        rollback: Option<u32>,
+        was_confirmed_active: bool,
+    },
 }
 
 /// Snapshot of Windows `RTL_OSVERSIONINFOEXW` (`0x11c` bytes) captured via
@@ -230,8 +257,14 @@ pub struct RmServer {
     /// Elapsed time in nanoseconds from a clock that setting the system time does not
     /// move, and its reading when it was set.
     elapsed_source: Option<(fn() -> u64, u64)>,
+    pid_vram_ctx: usize,
+    pid_vram_source: Option<pid_info::PidVramSource>,
     /// Current `NV2080_CTRL_GPU_RECOVERY_ACTION_*` derived from GSP-RM `RECOVERY_ACTION` events.
     recovery_action: u32,
+    /// Number of live caller `0x0080` devices with a confirmed active CUDA Force-P2 limit (`#253`).
+    cuda_limit_active_devices: u32,
+    /// Queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations from freed devices (`#253`).
+    cuda_limit_pending_disables: crate::gpu::cuda_limit::PendingCudaLimitDisables,
     clocks: Option<ClockTelemetry>,
     wide_memory: Option<WideMemoryFields>,
     base_private: Option<BasePrivateFields>,
@@ -276,7 +309,11 @@ impl RmServer {
             time_source: None,
             load_unix_ns: None,
             elapsed_source: None,
+            pid_vram_ctx: 0,
+            pid_vram_source: None,
             recovery_action: 0,
+            cuda_limit_active_devices: 0,
+            cuda_limit_pending_disables: crate::gpu::cuda_limit::PendingCudaLimitDisables::new(),
             clocks: None,
             wide_memory: None,
             base_private: None,
@@ -311,12 +348,23 @@ impl RmServer {
         self.zcull_info = None;
         self.vram_used = 0;
         self.resident_bytes = 0;
+        self.pid_vram_ctx = 0;
+        self.pid_vram_source = None;
         self.recovery_action = 0;
+        self.cuda_limit_active_devices = 0;
+        self.cuda_limit_pending_disables = crate::gpu::cuda_limit::PendingCudaLimitDisables::new();
         self.registration = identity::Registration::EMPTY;
         self.clocks = None;
         self.wide_memory = None;
         self.base_private = None;
         self.process_policy = None;
+    }
+
+    /// Registers an OS-managed per-PID resident VRAM enumerator (such as the WDDM
+    /// VidMm allocation store) queried by `NV2080_CTRL_CMD_GPU_GET_PID_INFO`.
+    pub fn set_pid_vram_source(&mut self, ctx: usize, source: Option<pid_info::PidVramSource>) {
+        self.pid_vram_ctx = if source.is_some() { ctx } else { 0 };
+        self.pid_vram_source = source;
     }
 
     /// Set once for the lifetime of a kernel owner, outside control dispatch.
@@ -823,7 +871,223 @@ impl RmServer {
             // Device +1A8 remains populated through release (1408491B0).
             self.spaces.release(r);
         }
+        let lim = &mut self.objects[index].cuda_limit;
+        let was_confirmed = lim.refcnt > 0 && !lim.desynced;
+        let needed = lim.needs_disable();
+        if was_confirmed {
+            self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_sub(1);
+        }
+        if needed && self.cuda_limit_active_devices == 0 {
+            self.cuda_limit_pending_disables.stash_from_device(lim);
+        } else {
+            lim.clear();
+        }
         self.objects[index] = RmObjectEntry::empty();
+    }
+
+    /// Plans a caller-scoped `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`, 1 B)
+    /// request against the caller's own `NV01_DEVICE_0` (`0x0080`) object (`#253`).
+    ///
+    /// - Keeps separate per-device refcounts so one caller cannot underflow or clear another
+    ///   caller's active limit, and exiting/freeing a caller device cleans up only its own count.
+    /// - Suppresses redundant `0x0080_2009` RPCs on the shared internal GSP device whenever
+    ///   another live caller already holds a confirmed active limit (`active_devices > 0`).
+    pub fn cuda_limit_plan(
+        &mut self,
+        h_client: u32,
+        h_object: u32,
+        params: &[u8],
+    ) -> Result<CudaLimitPlan, NvStatus> {
+        use crate::gpu::cuda_limit::SetControlPlan;
+        if h_client == 0 || !self.has_client(h_client) {
+            return Err(NvStatus::INVALID_CLIENT);
+        }
+        let index = self
+            .object_index(h_client, h_object)
+            .map_err(|_| NvStatus::OBJECT_NOT_FOUND)?;
+        if self.objects[index].class_id != rm_class::NV01_DEVICE_0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let was_confirmed_active =
+            self.objects[index].cuda_limit.refcnt > 0 && !self.objects[index].cuda_limit.desynced;
+        match self.objects[index]
+            .cuda_limit
+            .plan_set_control(params, false)
+        {
+            SetControlPlan::CompleteLocally(st) => Ok(CudaLimitPlan::CompleteLocally(st)),
+            SetControlPlan::Forward { wire_cmd, rollback } => {
+                // Another caller already holds a confirmed firmware limit on the shared internal
+                // device: never forward a desynced caller's disable (which would drop the active
+                // caller's limit) or a duplicate enable.
+                if rollback.is_none() && self.cuda_limit_active_devices > 0 {
+                    let lim = &mut self.objects[index].cuda_limit;
+                    if params[0] == 0 {
+                        lim.clear();
+                    } else {
+                        lim.in_flight = false;
+                        lim.desynced = false;
+                        lim.refcnt = lim.refcnt.saturating_add(1);
+                        self.cuda_limit_active_devices =
+                            self.cuda_limit_active_devices.saturating_add(1);
+                    }
+                    return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
+                }
+                // Becoming active while another caller already holds a confirmed firmware limit:
+                // record this caller's active count locally without a duplicate 0x0080_2009 [1].
+                if rollback == Some(0) && self.cuda_limit_active_devices > 0 {
+                    self.objects[index]
+                        .cuda_limit
+                        .reconcile_set_control(rollback, Ok(NvStatus::OK));
+                    self.cuda_limit_active_devices =
+                        self.cuda_limit_active_devices.saturating_add(1);
+                    return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
+                }
+                // Becoming inactive while another caller still holds a confirmed firmware limit:
+                // keep the firmware limit on for the remaining caller(s).
+                if rollback == Some(1) && self.cuda_limit_active_devices > 1 {
+                    self.objects[index]
+                        .cuda_limit
+                        .reconcile_set_control(rollback, Ok(NvStatus::OK));
+                    self.cuda_limit_active_devices =
+                        self.cuda_limit_active_devices.saturating_sub(1);
+                    return Ok(CudaLimitPlan::CompleteLocally(NvStatus::OK));
+                }
+                Ok(CudaLimitPlan::Forward {
+                    object_index: index,
+                    wire_cmd,
+                    rollback,
+                    was_confirmed_active,
+                })
+            }
+        }
+    }
+
+    /// Reconciles per-device and active-device CUDA Force-P2 state after a forwarded
+    /// `0x0080_2009` RPC settles (`#253`).
+    pub fn cuda_limit_reconcile(
+        &mut self,
+        object_index: usize,
+        rollback: Option<u32>,
+        was_confirmed_active: bool,
+        result: Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
+    ) {
+        let Some(entry) = self.objects.get_mut(object_index) else {
+            return;
+        };
+        if !entry.in_use {
+            return;
+        }
+        entry.cuda_limit.reconcile_set_control(rollback, result);
+        let now_confirmed_active = entry.cuda_limit.refcnt > 0 && !entry.cuda_limit.desynced;
+        match (was_confirmed_active, now_confirmed_active) {
+            (false, true) => {
+                self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_add(1);
+            }
+            (true, false) => {
+                self.cuda_limit_active_devices = self.cuda_limit_active_devices.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `true` when freed/exited devices owe a `0x0080_2004` firmware disable RPC.
+    #[inline]
+    pub const fn has_pending_cuda_limit_disables(&self) -> bool {
+        self.cuda_limit_pending_disables.count() > 0
+    }
+
+    /// Returns the number of queued `0x0080_2004` firmware disable obligations.
+    #[inline]
+    pub const fn pending_cuda_limit_disable_count(&self) -> u32 {
+        self.cuda_limit_pending_disables.count()
+    }
+
+    /// Returns `true` when any live device or queued teardown owes a CUDA Force-P2 disable.
+    pub fn has_active_cuda_limit(&self) -> bool {
+        self.cuda_limit_active_devices > 0
+            || self.cuda_limit_pending_disables.count() > 0
+            || self
+                .objects
+                .iter()
+                .any(|o| o.in_use && o.cuda_limit.needs_disable())
+    }
+
+    /// Pops one pending `0x0080_2004` disable obligation so the kernel can drop `state_lock`
+    /// before executing the `PASSIVE_LEVEL` GSP-RM RPC, then settle via
+    /// [`Self::settle_pending_cuda_limit_disable`].
+    ///
+    /// If another live caller already holds a confirmed firmware limit, clears any stale
+    /// queued obligation and returns `false` so firmware is never disabled beneath that caller.
+    pub fn take_pending_cuda_limit_disable(&mut self) -> bool {
+        if self.cuda_limit_active_devices > 0 {
+            self.cuda_limit_pending_disables.clear();
+            return false;
+        }
+        self.cuda_limit_pending_disables.try_pop()
+    }
+
+    /// Settles one pending `0x0080_2004` obligation popped via
+    /// [`Self::take_pending_cuda_limit_disable`].
+    pub fn settle_pending_cuda_limit_disable(
+        &mut self,
+        result: Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
+    ) {
+        if self.cuda_limit_active_devices > 0 {
+            self.cuda_limit_pending_disables.clear();
+            return;
+        }
+        self.cuda_limit_pending_disables.settle_popped(result);
+    }
+
+    /// Drains queued `0x0080_2004` (`INTERNAL_PERF_CUDA_LIMIT_DISABLE`) obligations.
+    pub fn drain_cuda_limit_disables(
+        &mut self,
+        internal_client: u32,
+        internal_device: u32,
+        send_disable: impl FnMut(u32, u32) -> Result<NvStatus, crate::gpu::cuda_limit::TransportFailure>,
+    ) {
+        if self.cuda_limit_active_devices > 0 {
+            self.cuda_limit_pending_disables.clear();
+            return;
+        }
+        self.cuda_limit_pending_disables
+            .drain(internal_client, internal_device, send_disable);
+    }
+
+    /// Consolidates all remaining live/desynced caller devices into at most one firmware
+    /// `0x0080_2004` disable obligation prior to `GSP_UNLOAD`.
+    pub fn prepare_all_cuda_limit_disable(&mut self) {
+        let mut any_live = self.cuda_limit_active_devices > 0;
+        for obj in &mut self.objects {
+            if obj.in_use && obj.cuda_limit.needs_disable() {
+                any_live = true;
+                if self.cuda_limit_pending_disables.count() == 0 {
+                    self.cuda_limit_pending_disables
+                        .stash_from_device(&mut obj.cuda_limit);
+                } else {
+                    obj.cuda_limit.clear();
+                }
+            }
+        }
+        self.cuda_limit_active_devices = 0;
+        if any_live && self.cuda_limit_pending_disables.count() == 0 {
+            let mut synthetic = crate::gpu::cuda_limit::DeviceCudaLimit {
+                refcnt: 1,
+                desynced: false,
+                in_flight: false,
+            };
+            self.cuda_limit_pending_disables
+                .stash_from_device(&mut synthetic);
+        }
+    }
+
+    /// Clears all host-side CUDA Force-P2 tracking once the firmware session has stopped.
+    pub fn reset_cuda_limits(&mut self) {
+        for obj in &mut self.objects {
+            obj.cuda_limit.clear();
+        }
+        self.cuda_limit_active_devices = 0;
+        self.cuda_limit_pending_disables = crate::gpu::cuda_limit::PendingCudaLimitDisables::new();
     }
 
     #[inline(never)]
@@ -934,6 +1198,7 @@ impl RmServer {
             }
         }
         self.objects[dst].memory = self.objects[src].memory;
+        self.objects[dst].memory_duped = self.objects[src].memory.is_some();
         self.objects[dst].device = self.objects[src].device;
         match self.finish_object(dst) {
             Ok(h) => {
@@ -976,6 +1241,117 @@ impl RmServer {
             return NvStatus::INVALID_CLIENT;
         }
         NvStatus::NOT_SUPPORTED
+    }
+
+    fn client_pid(&self, h_client: u32) -> u32 {
+        if h_client == 0 {
+            return 0;
+        }
+        self.clients
+            .iter()
+            .find(|c| c.handle == h_client)
+            .and_then(|c| u32::try_from(c.owner).ok())
+            .unwrap_or(0)
+    }
+
+    fn client_has_class(&self, h_client: u32, class_id: u32) -> bool {
+        self.objects
+            .iter()
+            .any(|o| o.in_use && o.h_client == h_client && o.class_id == class_id)
+    }
+
+    fn client_matches_pid_query(&self, h_client: u32, query: pid_info::PidQuery) -> bool {
+        match query {
+            pid_info::PidQuery::Nothing => false,
+            pid_info::PidQuery::Subdevice => {
+                self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
+            }
+            pid_info::PidQuery::MpsCompute => {
+                self.client_has_class(h_client, 0x900e)
+                    && self.client_has_class(h_client, rm_class::NV20_SUBDEVICE_0)
+            }
+            pid_info::PidQuery::ChannelObject(class_id) => self.objects.iter().any(|o| {
+                o.in_use
+                    && o.h_client == h_client
+                    && o.class_id == class_id
+                    && self.objects.iter().any(|p| {
+                        p.in_use
+                            && p.h_client == h_client
+                            && p.h_object == o.h_parent
+                            && allocation::family(p.class_id) == 0x906f
+                    })
+            }),
+        }
+    }
+
+    fn memory_share(&self, idx: usize, key: memory::objects::Reference) -> pid_info::VideoShare {
+        let refs = self
+            .objects
+            .iter()
+            .filter(|o| o.in_use && o.memory == Some(key))
+            .count();
+        if refs <= 1 {
+            pid_info::VideoShare::Private
+        } else if self.objects[idx].memory_duped {
+            pid_info::VideoShare::Duped
+        } else {
+            pid_info::VideoShare::Owned
+        }
+    }
+
+    #[inline(never)]
+    fn handle_gpu_get_pids(&self, params: &mut [u8]) -> NvStatus {
+        let query = match pid_info::pid_query(params) {
+            Ok(q) => q,
+            Err(st) => return st,
+        };
+        let mut count = 0usize;
+        for c in &self.clients {
+            if c.handle == 0 || c.owner == 0 {
+                continue;
+            }
+            let Ok(pid) = u32::try_from(c.owner) else {
+                continue;
+            };
+            if self.client_matches_pid_query(c.handle, query) {
+                count = pid_info::pids_add(params, count, pid);
+            }
+        }
+        pid_info::pids_finish(params, count);
+        NvStatus::OK
+    }
+
+    #[inline(never)]
+    fn handle_gpu_get_pid_info(&self, params: &mut [u8]) -> NvStatus {
+        let count = match pid_info::pid_info_begin(params) {
+            Ok(n) => n,
+            Err(st) => return st,
+        };
+        for (idx, obj) in self.objects.iter().enumerate() {
+            if !obj.in_use {
+                continue;
+            }
+            let Some(key) = obj.memory else {
+                continue;
+            };
+            let pid = self.client_pid(obj.h_client);
+            if pid == 0 {
+                continue;
+            }
+            let bytes = self.memory_resident(key);
+            if bytes == 0 {
+                continue;
+            }
+            pid_info::pid_info_add(params, count, pid, bytes, || self.memory_share(idx, key));
+        }
+        if let Some(source) = self.pid_vram_source {
+            source(self.pid_vram_ctx, &mut |pid, bytes, share| {
+                if pid != 0 && bytes != 0 {
+                    pid_info::pid_info_add(params, count, pid, bytes, || share);
+                }
+            });
+        }
+        NvStatus::OK
     }
 
     #[inline(never)]
@@ -1245,6 +1621,18 @@ impl RmServer {
         }
         // Host answers of stock 621.47 (see `stock_local`). Only the time queries read the clock.
         if identity.is_none_or(|id| id.gsp_abi == crate::gpu::gsp_rpc::GspAbiVersion::R620) {
+            let (pci_domain, pci_bus, pci_device) = self.registration.pci_bdf();
+            let pci_dev = controls::chip_specs(identity).pci_device_id;
+            let pci_device_id = if pci_dev != 0 {
+                (u32::from(pci_dev) << 16) | 0x10de
+            } else {
+                0
+            };
+            let has_active_nvenc_session = cmd == stock_local::NVENC_SW_SESSION_INFO
+                && self
+                    .objects
+                    .iter()
+                    .any(|e| e.in_use && e.class_id == rm_class::NVA0BC_NVENC_SW_SESSION);
             let host = stock_local::Host {
                 now_unix_ns: match cmd {
                     stock_local::TIMER_GET_TIME => self.time_source.map(|now| now()),
@@ -1254,10 +1642,22 @@ impl RmServer {
                 gb202: capabilities::gb202(identity),
                 hcc_capable: identity.is_none_or(|id| id.arch_family.requires_gsp()),
                 recovery_action: self.recovery_action,
+                pci_domain,
+                pci_bus,
+                pci_device,
+                pci_device_id,
+                user_caller: h_client != 0,
+                has_active_nvenc_session,
             };
             if let Some(status) = stock_local::answer_with(cmd, params, host) {
                 return status;
             }
+        }
+        if cmd == pid_info::CMD_GET_PIDS {
+            return self.handle_gpu_get_pids(params);
+        }
+        if cmd == pid_info::CMD_GET_PID_INFO {
+            return self.handle_gpu_get_pid_info(params);
         }
         if cmd == controls::cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2
             && capabilities::gb202(identity)
@@ -7846,6 +8246,183 @@ pub(crate) mod tests {
         };
         assert_eq!(srv.dup_object(&mut dup_same), NvStatus::INVALID_ARGUMENT);
         assert!(!srv.has_object(client_a, 0x0080_0098));
+    }
+
+    #[test]
+    fn gpu_get_pids_and_pid_info_track_processes_and_vram_sharing() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        fn release_stub(_token: usize) {
+            RELEASED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut srv = RmServer::new();
+        srv.attach_gpu();
+
+        // Kernel client (owner == 0) holding a subdevice must never appear in GET_PIDS.
+        let (k_client, k_sub) = srv.with_caller(0, |srv| {
+            let k_client = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let k_dev = srv
+                .alloc_object(k_client, k_client, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let k_sub = srv
+                .alloc_object(k_client, k_dev, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            (k_client, k_sub)
+        });
+
+        // Process 4100: two clients (tests deduplication), one holds a Blackwell channel + compute.
+        let (c1, d1, s1) = srv.with_caller(4100, |srv| {
+            let c1 = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d1 = srv
+                .alloc_object(c1, c1, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let s1 = srv
+                .alloc_object(c1, d1, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            let ch1 = srv.alloc_object(c1, d1, 0xca6f_0001, 0xca6f).unwrap();
+            let _comp1 = srv.alloc_object(c1, ch1, 0xcbc0_0001, 0xcbc0).unwrap();
+            let c1_dup = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d1_dup = srv
+                .alloc_object(c1_dup, c1_dup, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let _s1_dup = srv
+                .alloc_object(c1_dup, d1_dup, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            (c1, d1, s1)
+        });
+
+        // Process 4200: subdevice + MPS_COMPUTE (0x900e), no compute channel.
+        let (c2, d2) = srv.with_caller(4200, |srv| {
+            let c2 = srv
+                .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+                .unwrap();
+            let d2 = srv
+                .alloc_object(c2, c2, 0x0080_0001, rm_class::NV01_DEVICE_0)
+                .unwrap();
+            let _s2 = srv
+                .alloc_object(c2, d2, 0x2080_0001, rm_class::NV20_SUBDEVICE_0)
+                .unwrap();
+            let _mps2 = srv.alloc_object(c2, c2, 0x900e_0001, 0x900e).unwrap();
+            (c2, d2)
+        });
+
+        // Query Subdevice PIDs: returns [4100, 4200] deduplicated, excluding kernel owner 0.
+        let mut p = vec![0u8; pid_info::GET_PIDS_PARAMS];
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&rm_class::NV20_SUBDEVICE_0.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, k_client, k_sub, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4100);
+        assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 4200);
+
+        // Query compute class (0xcbc0) on channel: only process 4100 matches.
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0xcbc0u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4100);
+
+        // Query MPS_COMPUTE (0x900e): only process 4200 matches.
+        p.fill(0);
+        p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0x900eu32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 4200);
+
+        // Query vGPU guest idType == 1: returns 0 PIDs.
+        p.fill(0);
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&0xcbc0u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PIDS, &mut p),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0);
+
+        // Allocate resident video memory on c1:
+        //   mem_priv: 4 MiB private to process 4100
+        //   mem_shared: 8 MiB owned by process 4100, duped into process 4200
+        let mut mem_priv = 0x0040_0001u32;
+        assert_eq!(
+            srv.owned_allocation(c1, d1, &mut mem_priv, 0x0040, |_, _| {
+                Ok(memory::objects::Owner::new(1, 4 << 20, release_stub))
+            }),
+            NvStatus::OK
+        );
+        let mut mem_shared = 0x0040_0002u32;
+        assert_eq!(
+            srv.owned_allocation(c1, d1, &mut mem_shared, 0x0040, |_, _| {
+                Ok(memory::objects::Owner::new(2, 8 << 20, release_stub))
+            }),
+            NvStatus::OK
+        );
+        let mut dup = RmDupObject {
+            h_client: c2,
+            h_parent: d2,
+            h_object: 0x0040_0009,
+            h_client_src: c1,
+            h_object_src: mem_shared,
+            flags: 0,
+            status: 0,
+        };
+        assert_eq!(srv.dup_object(&mut dup), NvStatus::OK);
+
+        // Query GET_PID_INFO for PIDs 4100 and 4200.
+        let mut info = vec![0u8; pid_info::GET_PID_INFO_PARAMS];
+        info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        info[8..12].copy_from_slice(&4100u32.to_le_bytes());
+        info[80..84].copy_from_slice(&4200u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PID_INFO, &mut info),
+            NvStatus::OK
+        );
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        // Process 4100: 4 MiB private, 8 MiB owned, 0 duped.
+        assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()), 0);
+        assert_eq!(rd64(&info, 24), 4 << 20);
+        assert_eq!(rd64(&info, 32), 8 << 20);
+        assert_eq!(rd64(&info, 40), 0);
+        // Process 4200: 0 private, 0 owned, 8 MiB duped.
+        assert_eq!(u32::from_le_bytes(info[88..92].try_into().unwrap()), 0);
+        assert_eq!(rd64(&info, 96), 0);
+        assert_eq!(rd64(&info, 104), 0);
+        assert_eq!(rd64(&info, 112), 8 << 20);
+
+        // After process 4100 frees its handle to mem_shared, process 4200 is the sole
+        // remaining reference and the 8 MiB is now counted as Private.
+        assert_eq!(srv.free_object(c1, mem_shared), NvStatus::OK);
+        info.fill(0);
+        info[0..4].copy_from_slice(&2u32.to_le_bytes());
+        info[8..12].copy_from_slice(&4100u32.to_le_bytes());
+        info[80..84].copy_from_slice(&4200u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_control_params(None, c1, s1, pid_info::CMD_GET_PID_INFO, &mut info),
+            NvStatus::OK
+        );
+        assert_eq!(rd64(&info, 24), 4 << 20);
+        assert_eq!(rd64(&info, 32), 0);
+        assert_eq!(rd64(&info, 40), 0);
+        assert_eq!(rd64(&info, 96), 8 << 20);
+        assert_eq!(rd64(&info, 104), 0);
+        assert_eq!(rd64(&info, 112), 0);
     }
 }
 
