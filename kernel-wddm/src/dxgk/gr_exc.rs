@@ -62,6 +62,9 @@ pub(crate) enum Start {
     Closed,
 }
 
+/// Records of each kind (exception, other) per device start.
+pub(crate) const LOG_LIMIT: u32 = 16;
+
 /// What the thread's look at a held-off vector found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rearm {
@@ -87,6 +90,8 @@ pub(crate) struct State {
     armed: AtomicBool,
     /// The exception of the current hold has been reported.
     told: AtomicBool,
+    /// Records written since the device start: exceptions, others.
+    logged: [AtomicU32; 2],
     /// The route word before the move, to put back at the stop.
     before: AtomicU32,
     /// Leaf in bits 8..15, bit in bits 0..7.
@@ -109,6 +114,7 @@ impl State {
             closed: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             told: AtomicBool::new(false),
+            logged: [AtomicU32::new(0), AtomicU32::new(0)],
             before: AtomicU32::new(0),
             vector: AtomicU32::new(0),
             held: AtomicBool::new(false),
@@ -126,8 +132,17 @@ impl State {
         self.taken.store(0, Ordering::Relaxed);
         self.reported.store(0, Ordering::Relaxed);
         self.told.store(false, Ordering::Relaxed);
+        for n in &self.logged {
+            n.store(0, Ordering::Relaxed);
+        }
         self.armed.store(false, Ordering::SeqCst);
         self.closed.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether one more record of this kind may be written: `LOG_LIMIT` of
+    /// each kind per device start of this adapter.
+    pub(crate) fn may_log(&self, exception: bool) -> bool {
+        self.logged[usize::from(!exception)].fetch_add(1, Ordering::Relaxed) < LOG_LIMIT
     }
 
     /// The completion thread is about to ask for the start. Published

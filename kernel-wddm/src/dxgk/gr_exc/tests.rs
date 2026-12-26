@@ -330,3 +330,18 @@ fn a_stop_masks_for_a_thread_that_armed_but_had_not_enabled_yet() {
     assert_eq!(card.word(gr::ROUTE), 0x4000_00c0);
     assert_eq!(card.word(EN6), 0);
 }
+
+/// The record limit is per adapter, per kind and per device start.
+#[test]
+fn the_record_limit_is_per_adapter_kind_and_start() {
+    let (a, b) = (State::new(), State::new());
+    for _ in 0..LOG_LIMIT {
+        assert!(a.may_log(true));
+    }
+    assert!(!a.may_log(true));
+    // Another kind, and another adapter, have their own.
+    assert!(a.may_log(false));
+    assert!(b.may_log(true));
+    a.open();
+    assert!(a.may_log(true));
+}

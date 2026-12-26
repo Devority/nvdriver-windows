@@ -5349,23 +5349,16 @@ unsafe fn gr_exception_pass(ptr: *mut WddmAdapterContext, tried: &mut bool, held
 /// One record pair for an interrupt of the graphics stall vector: `GrExc`
 /// for an exception, `GrIntr` for anything else, then stock's other first
 /// reads for comparison with the trace. `n`: its number since the start,
-/// 0 when the thread found it. At most 16 pairs of each kind per start.
+/// 0 when the thread found it. At most `gr_exc::LOG_LIMIT` pairs of each
+/// kind per device start of the adapter.
 #[inline(never)]
 unsafe fn gr_exception_report(
     ptr: *mut WddmAdapterContext,
     n: u32,
     status: nv_win_core::gpu::gr_exception::Status,
 ) {
-    static EXCEPTIONS: AtomicU32 = AtomicU32::new(0);
-    static OTHERS: AtomicU32 = AtomicU32::new(0);
     let exception = status.exception_pending();
-    let seen = if exception { &EXCEPTIONS } else { &OTHERS };
-    if n == 1 {
-        // A new device start.
-        EXCEPTIONS.store(0, Ordering::Relaxed);
-        OTHERS.store(0, Ordering::Relaxed);
-    }
-    if seen.fetch_add(1, Ordering::Relaxed) >= 16 {
+    if !unsafe { &(*ptr).gsp_lock.gr_exc }.may_log(exception) {
         return;
     }
     klog::record(
