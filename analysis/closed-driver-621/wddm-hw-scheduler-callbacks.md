@@ -251,3 +251,22 @@ registers and resume at `140e3c110`: `140e3c13d` reads 7 in both cases.
 The old mapping stayed valid. OS locks and indirect calls were intercepted.
 This shows why the two local locks alone are insufficient; it does not
 establish that Windows permits this interleaving.
+
+### Replacement contract (WDK and static REA)
+
+[SetSchedulingLogBuffer](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/nc-d3dkmddi-dxgkddi_setschedulinglogbuffer)
+requires synchronous replacement: on return the GPU must have stopped
+writing the old log. The page gives no pre-call drain or exclusion guarantee.
+[Level zero](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/threading-and-synchronization-zero-level)
+is reentrant by default, including ISR and DPC. The published
+[level two](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/threading-and-synchronization-second-level)
+and [level three](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/threading-and-synchronization-third-level)
+idle guarantees have no documented assignment to this setter in those lists.
+The lists are examples, so omission alone cannot establish its actual level.
+
+621.47 entry `141999260` loads `[1413e15e8]` and tail-dispatches via
+`140e83aa8` without acquiring a lock. Neither this thunk nor the above
+caller paths establish OS serialization. Keep registration blocked until
+the direct writer has released its old pointer and firmware has completed
+the switch before return, including on clear. A queued command alone
+cannot establish completion.
