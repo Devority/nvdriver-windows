@@ -7,6 +7,8 @@
 mod allocation;
 #[path = "dxgk/clock.rs"]
 mod clock;
+#[path = "dxgk/gr_exc.rs"]
+pub(crate) mod gr_exc;
 #[path = "dxgk/intr.rs"]
 pub(crate) mod intr;
 #[path = "dxgk/oc.rs"]
@@ -42,6 +44,8 @@ pub struct GspLock {
     /// The source line of the owner's acquisition; 0 when free.
     pub(crate) word: AtomicU32,
     pub(crate) intr: intr::State,
+    /// The graphics engine's stall vector on the host (issue #277).
+    pub(crate) gr_exc: gr_exc::State,
 }
 
 pub(crate) struct GspLockGuard<'a> {
@@ -2438,6 +2442,7 @@ unsafe fn admit_start(
     ctx.gsp_lock.word.store(0, Ordering::Release);
     // No completion thread of this adapter exists here (checked above).
     unsafe { ctx.gsp_lock.intr.open() };
+    ctx.gsp_lock.gr_exc.open();
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
     Ok(true)
@@ -2589,6 +2594,13 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     let intr_mode = unsafe { driver_settings::trial_dword("IntrCompletion") }.unwrap_or(0);
     intr::MODE.store(intr_mode, Ordering::Relaxed);
     klog::record(b"TrialIntr", u64::from(intr_mode), 0, 0, 0);
+    // The graphics stall vector on the host (issue #277); absent on an
+    // installed system.
+    let gr_mode = unsafe { driver_settings::trial_dword("GrException") }.unwrap_or(0);
+    gr_exc::MODE.store(gr_mode, Ordering::Relaxed);
+    if gr_mode != 0 {
+        klog::record(b"TrialGrExc", u64::from(gr_mode), 0, 0, 0);
+    }
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
@@ -3195,6 +3207,11 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     // runs under the interrupt lock, because the interrupt routine ends
     // with `TOP_EN_SET`. `close` also covers a thread that could not be
     // joined: its later enable is refused.
+    // The same for the graphics stall vector: its route goes back to what
+    // the start found.
+    if unsafe { (*ctx_ptr).gsp_lock.gr_exc.close() } {
+        unsafe { intr_switch(ctx_ptr, IntrSwitch::GrMask) };
+    }
     if unsafe { (*ctx_ptr).gsp_lock.intr.close() } {
         unsafe {
             intr_switch(ctx_ptr, IntrSwitch::Mask);
@@ -5200,12 +5217,22 @@ enum IntrSwitch {
     Enable,
     Rearm,
     Mask,
+    /// The graphics stall vector (`gr_exc::State`): route and enable.
+    GrEnable,
+    /// Its enable again, once the engine reports no exception.
+    GrRearm,
+    /// Its enable withdrawn and the route put back.
+    GrMask,
 }
 
 struct IntrSync {
     state: *const intr::State,
+    gr: *const gr_exc::State,
     bar: crate::pci::RawBar0,
     op: IntrSwitch,
+    /// What `GrEnable` found; whether `GrRearm` enabled.
+    gr_start: Option<gr_exc::Start>,
+    gr_rearmed: bool,
 }
 
 /// DIRQL, under the interrupt lock (or PASSIVE_LEVEL when there is no
@@ -5224,6 +5251,9 @@ unsafe extern "system" fn sync_intr_switch(context: Pvoid) -> u8 {
         }
         IntrSwitch::Rearm => state.rearm(&mut s.bar),
         IntrSwitch::Mask => state.mask(&mut s.bar),
+        IntrSwitch::GrEnable => s.gr_start = Some(unsafe { &*s.gr }.enable(&mut s.bar)),
+        IntrSwitch::GrRearm => s.gr_rearmed = unsafe { &*s.gr }.rearm(&mut s.bar),
+        IntrSwitch::GrMask => unsafe { &*s.gr }.mask(&mut s.bar),
     }
     1
 }
@@ -5235,11 +5265,24 @@ unsafe extern "system" fn sync_intr_switch(context: Pvoid) -> u8 {
 /// by the stop for a tree that thread asked to enable.
 #[inline(never)]
 unsafe fn intr_switch(ptr: *mut WddmAdapterContext, op: IntrSwitch) {
+    let _ = unsafe { intr_switch_report(ptr, op) };
+}
+
+/// `intr_switch`, with what a graphics-vector change found: the start's
+/// result and whether a re-enable took place.
+#[inline(never)]
+unsafe fn intr_switch_report(
+    ptr: *mut WddmAdapterContext,
+    op: IntrSwitch,
+) -> (Option<gr_exc::Start>, bool) {
     let mut packet = unsafe {
         IntrSync {
             state: &raw const (*ptr).gsp_lock.intr,
+            gr: &raw const (*ptr).gsp_lock.gr_exc,
             bar: crate::pci::RawBar0::of(&raw const (*ptr).bar0_map),
             op,
+            gr_start: None,
+            gr_rearmed: false,
         }
     };
     let (sync, handle) = unsafe {
@@ -5257,10 +5300,65 @@ unsafe fn intr_switch(ptr: *mut WddmAdapterContext, op: IntrSwitch) {
     if ran == 0 {
         // Refused: no interrupt routine can be running against this
         // adapter through Dxgkrnl, so the change is made directly.
-        if !matches!(op, IntrSwitch::Rearm) {
+        if !matches!(op, IntrSwitch::Rearm | IntrSwitch::GrRearm) {
             klog::record(b"IntrNoSync", op as u64, u64::from(status as u32), 0, 0);
         }
         unsafe { sync_intr_switch(context) };
+    }
+    (packet.gr_start, packet.gr_rearmed)
+}
+
+/// The completion thread's part of the graphics stall vector (issue #277):
+/// start it once per device start, report an exception the interrupt
+/// routine took, and enable the vector again when the engine is clear.
+/// PASSIVE_LEVEL, adapter published. `tried`: the start was attempted;
+/// `held_since`: interrupt time of the last re-enable attempt.
+#[inline(never)]
+unsafe fn gr_exception_pass(ptr: *mut WddmAdapterContext, tried: &mut bool, held_since: &mut u64) {
+    let gr = unsafe { &(*ptr).gsp_lock.gr_exc };
+    if !*tried {
+        *tried = true;
+        let (start, _) = unsafe { intr_switch_report(ptr, IntrSwitch::GrEnable) };
+        let (kind, before, after) = match start {
+            Some(gr_exc::Start::Routed { before, after }) => (1u64, before, after),
+            Some(gr_exc::Start::Refused { before, after }) => (2, before, after),
+            Some(gr_exc::Start::NoRoute(word)) => (3, word, word),
+            Some(gr_exc::Start::Closed) | None => (4, 0, 0),
+        };
+        klog::record(b"GrExcRt", kind, u64::from(before), u64::from(after), 0);
+    }
+    if let Some((n, status)) = gr.take() {
+        // At most 16 reports per device start; the count goes on.
+        if n <= 16 {
+            klog::record(
+                b"GrExc",
+                u64::from(status.intr),
+                u64::from(status.exception),
+                u64::from(status.gpc_pending),
+                u64::from(status.current),
+            );
+            // The other first reads of stock's routine, for comparison
+            // with the trace. Reads only.
+            let bar = unsafe { crate::pci::RawBar0::of(&raw const (*ptr).bar0_map) };
+            use nv_win_core::gpu::MmioAccess as _;
+            klog::record(
+                b"GrExcP",
+                u64::from(bar.read32(0x0040_0704)),
+                u64::from(bar.read32(0x0040_0708)),
+                u64::from(bar.read32(0x0040_070c)),
+                u64::from(n),
+            );
+        }
+    }
+    if gr.held() {
+        let now = unsafe { KeQueryUnbiasedInterruptTime() };
+        // Every 100 ms while the engine keeps its exception.
+        if now.saturating_sub(*held_since) >= 1_000_000 {
+            *held_since = now;
+            if unsafe { intr_switch_report(ptr, IntrSwitch::GrRearm) }.1 {
+                klog::record(b"GrExcOn", 0, 0, 0, 0);
+            }
+        }
     }
 }
 
@@ -5285,6 +5383,8 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
     // Completion by interrupt: the thread waits instead of polling. The
     // switch can change while the device runs (`IOCTL_NV_ADMIN_TRIAL`).
     let mut enabled = false;
+    let mut gr_tried = false;
+    let mut gr_held_since = 0u64;
     let mut timed_out = false;
     #[cfg(not(test))]
     let mut high_priority = false;
@@ -5309,6 +5409,13 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
                 unsafe { intr_switch(ptr, IntrSwitch::Enable) };
             }
             enabled = state.live();
+            // That start cleared every leaf enable.
+            if enabled && unsafe { (*ptr).gsp_lock.gr_exc.live() } {
+                unsafe { intr_switch(ptr, IntrSwitch::GrEnable) };
+            }
+        }
+        if gr_exc::on() {
+            unsafe { gr_exception_pass(ptr, &mut gr_tried, &mut gr_held_since) };
         }
         #[cfg(not(test))]
         if (enabled && intr::high_priority()) != high_priority {
@@ -9370,10 +9477,14 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
     // This adapter's state only: live from its thread's enable until the
     // mask, both made under the lock this routine runs under.
     let state = unsafe { &(*adapter).gsp_lock.intr };
-    if !state.live() {
+    let gr = unsafe { &(*adapter).gsp_lock.gr_exc };
+    if !state.live() && !gr.live() {
         return 0;
     }
     let mut bar = unsafe { crate::pci::RawBar0::of(&raw const (*adapter).bar0_map) };
+    // The graphics stall vector (`Trial\GrException`): acknowledged, read
+    // and held off here; the completion thread reports it.
+    let exception = gr.service(&mut bar);
     let (notify, queue, handle) = unsafe {
         (
             (&raw const (*adapter).dxgk_interface.dxgk_cb_notify_interrupt).read(),
@@ -9390,7 +9501,8 @@ unsafe extern "system" fn dxgk_ddi_interrupt_routine(
             }
         }
     };
-    if !state.service(&mut bar, announce) {
+    let completion = state.service(&mut bar, announce);
+    if !completion && !exception {
         return 0;
     }
     if let Some(queue) = queue {
@@ -9408,6 +9520,9 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     // lock only for adapter-owned data at DISPATCH_LEVEL.
     let adapter = miniport_device_context.cast::<WddmAdapterContext>();
     unsafe { (*adapter).gsp_lock.intr.deferred() };
+    if unsafe { (*adapter).gsp_lock.gr_exc.deferred() } {
+        unsafe { (*adapter).gsp_lock.intr.wake() };
+    }
     let (dpc, access, lock, iface) = unsafe {
         (
             &(*adapter).dpc,

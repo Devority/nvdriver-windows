@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Graphics exception on the host: route and report, behind `Trial\GrException` (issue #277, trial build 20.0.16.2633, host work only)
+
+Branch `fix/gr-exception-service` on main `66fe970`. Facts: `perf/traces/2026-12-26-stock-nowait-gr-exception/README.md`.
+
+- MEASURED (RTX 5090, VFIO guest): stock has `400154h` = `800000C0h` and takes leaf 6 bit 0 of the CPU tree when pending compute work faults in `ctxorder.py nowait`; it handles the exception in the host (one service of 96,982 register accesses, 1.27 s) and the test passes without an engine timeout. This driver has `400154h` = `400000C0h`, no leaf enable, no host interrupt during the fault; the channel stops and Dxgkrnl's timeout recovers it.
+- Change, only with `Trial\GrException` bit 0 (absent: no register write changes): the completion thread moves the route to the host and enables that one vector (`GrExcRt` a = 1 routed, 2 write refused, 3 no route, b / c = the word before / after). The interrupt routine acknowledges the leaf bit, reads `400100h`, `400108h`, `400118h`, `409B00h` and masks the vector. The thread logs `GrExc` (those four words) and `GrExcP` (`400704h`, `400708h`, `40070Ch`, count) and enables the vector again when `400100h` shows no exception (`GrExcOn`). The stop puts the route back.
+- Not done, marked in `kernel-wddm/src/dxgk/gr_exc.rs`: stock's service itself, `400500h`, the fault vector (leaf 4 bit 4, GET write), and the report of the faulting channel to Dxgkrnl. Recovery is still the timeout path; the switch only shows whether and when the host sees the exception.
+- [V] offline only: core and miniport tests. Not run on the card. First run: one `nowait` round with `GrException` = 1 and a 100 ms klog capture: `GrExcRt` a=1 c=`800000c0`; a `GrExc` record at the fault with a = `00200000`; time from `GrExc` to `HwHung`; `GrExcOn` after the reset; the suite once for no change.
+
 ## 2026-12-26 · CUDA / OpenCL / NVDEC contexts refused since #313: kernel-issued handles (issue #385, trial build 20.0.16.2631, host work only)
 
 Branch `fix/cuda-fixed-handles` on main `ca23e0a`.
