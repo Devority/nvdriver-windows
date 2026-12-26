@@ -177,3 +177,51 @@ running writer: `1418c0929` chooses the alternate scheduler when node
 `+4` bit 25 is set and `+8` bit 28 is clear. Otherwise it looks up the
 engine for `14191de70`. That choice alone does not establish which types
 can reach the mutex-only replacement path.
+
+## What protects the old buffer? [A]
+
+* The DDI wrapper `14189c790` validates the adapter and arguments and traces
+  the call. Neither it nor `1418c0780` visibly takes a reference on the old
+  buffer. `140e78410` checks node bounds and either reads a pointer at
+  `+0xdc08 + 8*(8*node + engine)` or calls scheduler slot `+0x58`.
+  For vtable `140ec3508`, that slot is `1400a8a10`, another bounds check
+  and plain pointer load at scheduler `+0x198 + 8*(8*node + engine)`.
+* Worker `14191ece0` clears event `+0x68`, resolves adapter slot `+0x290`
+  with argument 1 and looks up the engine twice (`14191ef76`, `14191efc5`).
+  The first result gates the second lookup. `14191efcd` passes the second
+  result to `140e3baf0`. The buffer is read under the same mutex used by
+  the setter. The event carries no saved log address.
+* Scheduler slot `+0x78` (`140e3ef80`) also uses `+0x58`. Its direct
+  writer tries `KeTryToAcquireSpinLockAtDpcLevel` at `140e3c0f6`; failure
+  skips the write. Success snapshots `+0x3c0` into R14 at `140e3c109`.
+  Threshold equality leads to the same synchronized notification
+  (`140e3c29e`, callback `140e3ea10`, message 0) before spinlock release
+  at `140e3c36a`. The notification context contains ordinals and adapter,
+  no buffer pointer. Synchronizing that callback does not cover the
+  earlier pointer load or ring stores.
+* Engine teardown `140e3de90` calls `14191e4d0` before freeing `+0x438`.
+  It attempts `cmpxchg(+0x440, -1, 0)` and delays 5 ms while the observed
+  value is 1. This wait is absent from `14191de70`. Later `14191dd60`
+  clears **source** fields `+0x3e0/+0x3e8` under the mutex for eligible
+  worker nodes. `14191dc40` handles source mappings and handles, and
+  `140e40980` operates on the list at `+0x3f8`. None of these operations
+  proves retirement of the OS ring at `+0x3c0`.
+
+The missing proof is exclusion between the direct writer's snapshot and
+release and the return of a replacement DDI, or a topology guarantee
+that excludes this combination. The alternate scheduler also still needs
+proof that its type-5 response retires prior writes. No concurrent access
+or use-after-free was observed.
+
+## Setter probes [E]
+
+224 Unicorn cases at `1418c0780` crossed the four combinations of bits
+19/25, bit 28, engine presence and alternate object presence with seven
+argument sets (including zero count, threshold equality, null addresses
+and a high-dword count mismatch). Adapter and lookup calls were modeled;
+execution stopped at dispatch or the return epilogue. All matched the
+table above. Four separate `14191de70` runs (install, replace, clear,
+zero count with nonzero fields) recorded exactly: wait on `+0x388`,
+write threshold, CPU address, GPU address, release `+0x388`. The last
+case hit three diagnostics and still stored all fields. Wait and release
+were intercepted; these tests establish ordering within one call only.
