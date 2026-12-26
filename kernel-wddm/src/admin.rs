@@ -346,9 +346,13 @@ fn handle_gr_state(out: &mut [u8]) -> Result<usize, NtStatus> {
     // under it does not hide them.
     let ctx = adapter.0;
     let session = unsafe { core::ptr::addr_of!((*ctx).gsp_session).read_volatile() };
-    let fatal = unsafe { session.as_ref() }.map_or([0; 6], |s| {
-        core::array::from_fn(|i| s.fatal_words[i].load(Ordering::Acquire))
-    });
+    let fatal = if session.is_null() {
+        [0; 6]
+    } else {
+        // Only the atomic words are referenced: the session itself may be
+        // borrowed exclusively by a request in progress.
+        unsafe { crate::gsp_session::GspRuntimeSession::read_fatal_words(session) }
+    };
     unsafe { &(*ctx).gsp_lock.gr_exc }
         .report(out, fatal)
         .ok_or(NtStatus::BUFFER_TOO_SMALL)

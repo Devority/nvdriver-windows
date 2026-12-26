@@ -560,6 +560,16 @@ impl GspRuntimeSession {
         gone.store(true, core::sync::atomic::Ordering::Release);
     }
 
+    /// The fatal cause words, read without the lock and without a
+    /// reference to the session, which another thread may hold exclusively.
+    ///
+    /// # Safety
+    /// `session` points to a live session.
+    pub(crate) unsafe fn read_fatal_words(session: *const Self) -> [u32; 6] {
+        let words = unsafe { &*core::ptr::addr_of!((*session).fatal_words) };
+        core::array::from_fn(|i| words[i].load(core::sync::atomic::Ordering::Acquire))
+    }
+
     /// A request went unanswered. The third in a row marks GSP-RM fatal,
     /// except for requests to a channel known hung (`expect_silence`),
     /// which are recorded with d = 1 and not counted.
