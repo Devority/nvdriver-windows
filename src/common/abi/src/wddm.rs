@@ -29,14 +29,10 @@ pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2: usize = 0x608;
 pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_6: usize = 0x4c8;
 pub const DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_7: usize = 0x4d0;
 
-/// Interface version to register, from the experiment value `Trial\Wddm`
-/// (a WDDM version such as `0x2700`). Anything but an implemented step
-/// keeps the default, 2.6.
-pub const fn registration_version(trial: Option<u32>) -> u32 {
-    match trial {
-        Some(0x2700) => DXGKDDI_INTERFACE_VERSION_WDDM2_7,
-        _ => DXGKDDI_INTERFACE_VERSION_WDDM2_6,
-    }
+/// Keep registration at 2.6 until scheduler, reset and invalidation are safe.
+/// A trial value alone must not enable an unverified interface.
+pub const fn registration_version(_trial: Option<u32>) -> u32 {
+    DXGKDDI_INTERFACE_VERSION_WDDM2_6
 }
 
 /// Internal IOCTLs sent to `\Device\DxgKrnl` by `displib!DxgkInitialize` (`0x1400e285c`/`0x1400e2c5e`)
@@ -1556,7 +1552,7 @@ mod tests {
         }
         assert_eq!(
             registration_version(Some(0x2700)),
-            DXGKDDI_INTERFACE_VERSION_WDDM2_7
+            DXGKDDI_INTERFACE_VERSION_WDDM2_6
         );
     }
 
