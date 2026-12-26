@@ -28,6 +28,16 @@ Issue #153. Branch `perf/hwqueue-ddis` on main `bd1c2eb`. Nothing here has run o
 - BOUNDARY, not written because the stock facts are not read: the RM objects of a queue (channel, group, `2080_1211h`), how the progress fence gets its value, the node list without roles 16h and 18h (#175), the interface version (the driver registers WDDM 2.6; stock reports 3.2, #152). No queue is bound, so a submission to a tracked queue returns `STATUS_NOT_SUPPORTED` before any register is written. Dxgkrnl cannot reach the queue DDIs in any mode yet, because no node is advertised.
 - Next: the REA list in the pull request (create-queue and submit arguments on stock, the progress-fence write, node flags per node, context setup controls), then binding and submission.
 
+## 2026-12-26 · 152 · WDDM 2.7 registration behind `Trial\Wddm` (nothing run on hardware)
+
+Branch `feat/wddm-ver-trial`. Default unchanged: interface `0xB004` (WDDM 2.6).
+
+- `HKLM\SYSTEM\CurrentControlSet\Services\nvdriver_wddm\Trial`, DWORD `Wddm` = `0x2700`, read once in `DriverEntry`, registers `0xC004`. Any other value keeps 2.6. klog `TrialWddm` (value, version) and `DxgkInit` (version, status).
+- `DxgkDdiControlInterrupt3` is no longer put in the table: 2.7 is the first version that reads the slot, and leaving it empty keeps the OS on `ControlInterrupt2`.
+- This does not turn on hardware scheduling. Do not combine it with `Trial\HwQueues` bit 1 yet: `DxgkDdiSuspendContext`, `DxgkDdiResumeContext` and the other scheduler callbacks stock fills are missing.
+- First run in a VM only, with a snapshot. The switch takes effect when the driver is loaded again (device disable and enable for a volatile key, reboot otherwise).
+- Recovery if it does not boot: with a volatile key, reboot. With a saved key, boot Safe Mode and delete the value, or from WinRE: `reg load HKLM\off C:\Windows\System32\config\SYSTEM`, `reg delete HKLM\off\ControlSet001\Services\nvdriver_wddm\Trial /v Wddm /f`, `reg unload HKLM\off` (check `HKLM\off\Select` `Current` if the machine uses another control set).
+
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)
 
 Branch `feat/oc-watchdog`, merged with main `068c667`. Hardware run of head `a8313f7`: `docs/OVERCLOCK_DESIGN.md` 4.1.2.
