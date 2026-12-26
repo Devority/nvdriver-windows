@@ -2148,6 +2148,7 @@ pub unsafe fn initialize_miniport_driver(
         klog::record(b"TrialWddm", u64::from(value), u64::from(version), 0, 0);
     }
     unsafe { DriverInitializationData::init_in_place(init_data, version) };
+    hwq::set_callbacks(unsafe { &*init_data });
     let ddi_ver = unsafe { (*init_data).version };
     let status = unsafe { dxgk_initialize(driver_object, registry_path, init_data) };
     klog::record(
