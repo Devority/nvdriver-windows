@@ -90,6 +90,11 @@ The vtable targets establish these additional effects:
 | `+0xe3d0`, `+0x30` | `140e402a0` | Iterates engine records and builds scheduler messages for engine flag bit 25; the full configuration and dispatch remain unread. |
 | `+0xe3d0`, `+0x90` | `141922490` | Looks up the node/engine record, calls `141920970` with log buffer pointers, count and threshold, and may send a type-5 scheduler message. A missing record returns `0xc000009a`. |
 
+`141920970` copies the three qwords of its argument into the selected
+node/engine record at `+0x30`, `+0x38` and `+0x40`. No lock or wait appears
+in that helper itself. The caller's type-5 message and the lifetime of those
+pointers still require analysis.
+
 These are only entry points and effects. The message recipient, log-buffer
 writer and synchronization needed before unmapping the old buffer remain
 unresolved; these notes do not justify registering a callback or enabling
