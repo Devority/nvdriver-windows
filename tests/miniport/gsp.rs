@@ -5183,7 +5183,6 @@ fn the_fault_notice_is_recorded_and_changes_nothing() {
         "GspMmuQ a=0x0000001c b=0x66000000 c=0x66000001 d=0x66000002",
         "GspMmuQ2 a=0x66000003 b=0x66000004 c=0x66000005 d=0x66000006",
         "GspMmuR a=0x77110001 b=0x77110002 c=0x77110003 d=0x77110004",
-        "GspMmuA a=0x77110005 b=0x77110006 c=0x77110007 d=0x77110008",
     ];
     let mut seen = false;
     for _ in 0..200 {
@@ -5211,7 +5210,99 @@ fn the_fault_notice_is_recorded_and_changes_nothing() {
         }
         std::thread::yield_now();
     }
-    assert!(seen, "the four fault records never appeared together");
+    assert!(seen, "the three fault records never appeared together");
+    // The address and instance registers are a constant on the card: not logged.
+    assert!(!klog_text().contains("GspMmuA a=0x77110005"));
+}
+
+fn rpc_event(f: &mut Fixture, slot: u32, function: u32, words: &[u32]) {
+    let payload = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect::<std::vec::Vec<_>>();
+    let rpc = RpcHeader::request(function, payload.len() as u32, 41, 0);
+    pack_message_620(f.page(slot), NVDM_TYPE_RM_RPC, &rpc, &payload, false, None).unwrap();
+}
+
+/// Issue 277: the firmware's recovery event is recorded whole, so that a
+/// capture names the channel it blamed and the fault block it carried.
+#[test]
+fn the_recovery_event_is_recorded_whole() {
+    // 49 bytes more than a whole number of records: the last word is partial.
+    let words: std::vec::Vec<u32> = (0..13).map(|i| 0x5c00_0100 + i).collect();
+    let expected = [
+        "GspRc a=0x5c000100 b=0x5c000101 c=0x5c000104",
+        "GspRcA a=0x00000034 b=0x5c000100 c=0x5c000101 d=0x5c000102",
+        "GspRcW a=0x00000003 b=0x5c000103 c=0x5c000104 d=0x5c000105",
+        "GspRcW a=0x00000006 b=0x5c000106 c=0x5c000107 d=0x5c000108",
+        "GspRcW a=0x00000009 b=0x5c000109 c=0x5c00010a d=0x5c00010b",
+        "GspRcW a=0x0000000c b=0x5c00010c c=0x00000000 d=0x00000000",
+    ];
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::new();
+        rpc_event(&mut f, 0, event::RC_TRIGGERED, &words);
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+        assert!(matches!(f.receive(), Ok(Some(Msg620::Rpc(_, 52)))));
+        assert_eq!(unsafe { &*f.session }.rc_events, 1);
+        let log = klog_text();
+        if expected.iter().all(|line| log.contains(line)) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the recovery records never appeared together");
+}
+
+/// Issue 277: an event without a decoder is recorded raw only after a fault
+/// notice, and the print stream never is.
+#[test]
+fn undecoded_events_are_recorded_only_after_a_fault_notice() {
+    use nv_win_core::gpu::fault_notice::GMC_MMU_FAULT_QUEUED;
+    const BEFORE: &str = "c=0x5e000001 d=0x5e000002";
+    const AFTER: &str = "GspEvRaw a=0x00001029 b=0x0000000c c=0x5e000011 d=0x5e000012";
+    const PRINT: &str = "c=0x5e000021 d=0x5e000022";
+    const GMC: &str = "GspGmcRaw a=0x00040002 b=0x00000004 c=0x5e000031";
+    let mut seen = false;
+    for _ in 0..200 {
+        let mut f = Fixture::with_bar(0x00c0_0000);
+        rpc_event(
+            &mut f,
+            0,
+            event::PMU_HALTED,
+            &[0x5e00_0001, 0x5e00_0002, 0x5e00_0003],
+        );
+        let hdr = GmcApiHeader::request(GMC_MMU_FAULT_QUEUED, 0, 0, 0);
+        pack_gmcapi_620(f.page(1), &hdr, &[]).unwrap();
+        rpc_event(
+            &mut f,
+            2,
+            event::PMU_HALTED,
+            &[0x5e00_0011, 0x5e00_0012, 0x5e00_0013],
+        );
+        rpc_event(
+            &mut f,
+            3,
+            event::UCODE_LIBOS_PRINT,
+            &[0x5e00_0021, 0x5e00_0022, 0x5e00_0023],
+        );
+        let hdr = GmcApiHeader::request(0x0004_0002, 4, 0, 0);
+        pack_gmcapi_620(f.page(4), &hdr, &0x5e00_0031u32.to_le_bytes()).unwrap();
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 5);
+        for _ in 0..5 {
+            assert!(matches!(f.receive(), Ok(Some(_))));
+        }
+        let log = klog_text();
+        assert!(!log.contains(BEFORE));
+        assert!(!log.contains(PRINT));
+        if log.contains(AFTER) && log.contains(GMC) {
+            seen = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(seen, "the raw records never appeared together");
 }
 
 /// Any other GMCAPI event leaves no fault record.
@@ -7148,4 +7239,53 @@ fn gpc_clk_max_failed_companion_reset_remains_retryable() {
     assert!(!s.gpc_max_uncertain);
     assert_eq!(s.clock_override_state(), (0, 0, 0));
     assert_eq!(s.rpc_seq, 8);
+}
+
+/// #157: on GB202 the two words of the device identifier (`GPU_GET_INFO_V2` indices 0x23
+/// and 0x24) are read from the chip's register pair and nothing is sent to the firmware.
+/// Any other chip, and a pair that reads as a bus error, leaves both to the firmware.
+#[test]
+fn gpu_info_pdi_words_are_read_from_the_gb202_register_pair() {
+    use nv_win_core::rmapi::gpu_info::{PHYSICAL, SIZE};
+    let rd = |p: &[u8], at: usize| u32::from_le_bytes(p[at..at + 4].try_into().unwrap());
+    let list = |indices: &[u32]| {
+        let mut p = std::vec![0u8; SIZE];
+        p[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+        for (i, index) in indices.iter().enumerate() {
+            p[4 + i * 8..8 + i * 8].copy_from_slice(&index.to_le_bytes());
+        }
+        p
+    };
+    let mut f = Fixture::with_bar(0x82_1000);
+    let s = unsafe { &mut *f.session };
+
+    // MEASURED on the RTX 5090: boot word and the two register values stock returns.
+    f.bar.write32(0, 0x1b20_00a1);
+    f.bar.write32(0x82_0344, 0x876b_b717);
+    f.bar.write32(0x82_0348, 0x4396_bf1b);
+    let mut p = list(&[0x23, 0x24, 0x1c]);
+    assert_eq!(
+        s.gpu_info_host_pass(&mut f.bar, &mut p, 9),
+        Some(NvStatus::OK)
+    );
+    assert_eq!((rd(&p, 4), rd(&p, 8)), (0x23, 0x876b_b717));
+    assert_eq!((rd(&p, 12), rd(&p, 16)), (0x24, 0x4396_bf1b));
+    assert_eq!((rd(&p, 20), rd(&p, 24)), (0x1c, 9));
+    assert_eq!(s.rpc_seq, 0, "no request to the firmware");
+
+    // A pair that cannot be read is not an identifier: the firmware, as before.
+    f.bar.write32(0x82_0348, 0xbadf_1100);
+    let mut p = list(&[0x23, 0x24]);
+    assert_eq!(s.gpu_info_host_pass(&mut f.bar, &mut p, 9), None);
+    assert_eq!(rd(&p, 4), 0x23 | PHYSICAL);
+    assert_eq!(rd(&p, 12), 0x24 | PHYSICAL);
+
+    // Another chip (GB203) with the same register contents: unchanged behaviour.
+    f.bar.write32(0x82_0348, 0x4396_bf1b);
+    f.bar.write32(0, 0x1b30_00a1);
+    let mut p = list(&[0x23, 0x24]);
+    assert_eq!(s.gpu_info_host_pass(&mut f.bar, &mut p, 9), None);
+    assert_eq!(rd(&p, 4), 0x23 | PHYSICAL);
+    assert_eq!(rd(&p, 12), 0x24 | PHYSICAL);
+    assert_eq!(s.rpc_seq, 0);
 }

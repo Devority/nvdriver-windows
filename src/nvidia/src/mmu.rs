@@ -5,25 +5,51 @@
 
 pub mod activation;
 pub mod bar1;
+pub mod bar2;
 pub mod deadline;
 pub mod directory;
+pub mod engine_cache;
+pub mod engine_discovery;
+pub mod fault_channels;
 pub mod fault_decode;
 pub mod fault_ring;
+pub mod fault_setup;
 pub mod flush;
 pub mod gr_fault;
+pub mod group_recovery;
+pub mod gv100_channel;
 pub mod host_aperture;
+pub mod init;
+pub mod kepler_bus_aperture;
+pub mod kepler_dma_mapping;
+pub mod kepler_engine_table;
+pub mod kepler_fault_unit;
+pub mod kepler_page_table;
+pub mod kepler_pte;
+pub mod mmu_recovery;
 pub mod nbsi_prefix;
 pub mod pramin;
 pub mod process;
 pub mod progress;
 pub mod ramin;
+pub mod rm_tlb;
 pub mod root;
+pub mod root_migration;
+pub mod system_os;
 pub mod update;
+pub mod v2_map;
 pub mod wddm;
 pub mod window;
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::MmioAccess;
+
+pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
+    assert_eq!(dst.len(), src.len());
+    for (slot, &value) in dst.iter_mut().zip(src) {
+        *slot = value;
+    }
+}
 
 /// BAR0 PRI MMU TLB invalidation registers (`NV_PFB_PRI_MMU_INVALIDATE_PDB` / `_INVALIDATE`).
 pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;

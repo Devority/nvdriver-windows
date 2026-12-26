@@ -92,6 +92,24 @@ impl ArchFamily {
         }
     }
 
+    pub const fn from_boot0_arch(arch: u32) -> Option<Self> {
+        match arch {
+            0x110..=0x11f => Some(Self::Maxwell1),
+            0x120..=0x12f => Some(Self::Maxwell2),
+            0x130..=0x13f => Some(Self::Pascal),
+            // GV100 (0x140) and the Tegra194 integrated GV11B (0x150).
+            0x140..=0x15f => Some(Self::Volta),
+            0x160..=0x16f => Some(Self::Turing),
+            0x170..=0x17f => Some(Self::Ampere),
+            0x180..=0x18f => Some(Self::Hopper),
+            0x190..=0x19f => Some(Self::Ada),
+            0x1a0..=0x1af => Some(Self::Blackwell1),
+            0x1b0..=0x1bf => Some(Self::Blackwell2),
+            0x1c0..=0x1cf => Some(Self::Rubin),
+            _ => None,
+        }
+    }
+
     pub const fn mmu_format(self) -> MmuFormat {
         match self {
             Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
@@ -111,6 +129,49 @@ impl ArchFamily {
         matches!(
             self,
             Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin
+        )
+    }
+}
+
+/// Pre-GSP discrete chip identifiers (`nvdriver` `legacy_hal::chip::ChipId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyChipId {
+    Gk104,
+    Gk106,
+    Gk107,
+    Gm107,
+    Gm108,
+    Gm200,
+    Gm204,
+    Gm206,
+    Gp100,
+    Gp102,
+    Gp104,
+    Gp106,
+    Gp107,
+    Gp108,
+}
+
+impl LegacyChipId {
+    pub const fn is_kepler(self) -> bool {
+        matches!(self, Self::Gk104 | Self::Gk106 | Self::Gk107)
+    }
+
+    pub const fn is_maxwell(self) -> bool {
+        matches!(
+            self,
+            Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206
+        )
+    }
+
+    pub const fn is_maxwell_gen1(self) -> bool {
+        matches!(self, Self::Gm107 | Self::Gm108)
+    }
+
+    pub const fn is_pascal(self) -> bool {
+        matches!(
+            self,
+            Self::Gp100 | Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108
         )
     }
 }
