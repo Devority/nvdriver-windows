@@ -2148,6 +2148,7 @@ pub unsafe fn initialize_miniport_driver(
         klog::record(b"TrialWddm", u64::from(value), u64::from(version), 0, 0);
     }
     unsafe { DriverInitializationData::init_in_place(init_data, version) };
+    hwq::set_callbacks(unsafe { &*init_data });
     let ddi_ver = unsafe { (*init_data).version };
     let status = unsafe { dxgk_initialize(driver_object, registry_path, init_data) };
     klog::record(
@@ -9923,14 +9924,9 @@ unsafe extern "system" fn dxgk_ddi_dpc_routine(miniport_device_context: Pvoid) {
     };
     dpc.service(
         Some((access, dpc)),
-        || {
-            let _guard = unsafe { lock.lock_at_dpc() };
-            if let Some(gsp) = unsafe { (*adapter).gsp_session.as_ref() } {
-                if gsp.ready {
-                    let _ = gsp.msgq_used(unsafe { &(*adapter).bar0_map });
-                }
-            }
-        },
+        // The GSP session is not read here: its queue state changes under
+        // `gsp_lock` alone, which a DPC cannot wait for.
+        || {},
         || {
             if let Some(notify) = iface.dxgk_cb_notify_dpc {
                 {

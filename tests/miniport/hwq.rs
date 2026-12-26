@@ -85,10 +85,12 @@ fn mode_keeps_only_its_bits_and_advertises_only_with_both() {
     assert_eq!(configure(Some(0xffff_fff0)), 0);
     assert_eq!(configure(Some(0xffff_ffff)), TRACK | ADVERTISE);
     assert!(tracking());
-    // Both bits set: only node 0.
+    // Trial bits cannot bypass registration or reset/quarantine readiness.
+    CALLBACKS_READY.store(true, Ordering::Release);
     for node in 0..8 {
-        assert_eq!(advertised(node), SUBMIT_READY && node == NODE);
+        assert!(!advertised(node));
     }
+    CALLBACKS_READY.store(false, Ordering::Release);
     configure(None);
     // The rule itself.
     assert!(advertised_in(TRACK | ADVERTISE, true, NODE));
@@ -96,6 +98,19 @@ fn mode_keeps_only_its_bits_and_advertises_only_with_both() {
     assert!(!advertised_in(TRACK, true, NODE));
     assert!(!advertised_in(TRACK | ADVERTISE, true, NODE + 1));
     assert!(!advertised_in(TRACK | ADVERTISE, false, NODE));
+}
+
+#[test]
+fn callback_gate_requires_27_and_every_scheduler_slot() {
+    let mut slots = [core::ptr::dangling_mut(); 15];
+    assert!(!callbacks_present(0xb004, true, &slots));
+    assert!(!callbacks_present(0xc004, false, &slots));
+    assert!(callbacks_present(0xc004, true, &slots));
+    for i in [3, 4, 5, 6, 7, 8, 14] {
+        slots[i] = core::ptr::null_mut();
+        assert!(!callbacks_present(0xc004, true, &slots));
+        slots[i] = core::ptr::dangling_mut();
+    }
 }
 
 #[test]
@@ -461,6 +476,21 @@ fn present_on_a_tracked_queue_refuses_an_unimplemented_copy() {
         };
         assert_eq!(status, NOT_SUPPORTED);
         assert_eq!(args, before);
+        assert_eq!(
+            unsafe {
+                crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), core::ptr::null_mut())
+            },
+            0xc000_000du32 as i32
+        );
+        assert_eq!(
+            unsafe {
+                crate::dxgk::dxgk_ddi_present_to_hw_queue(
+                    core::ptr::null_mut(),
+                    args.as_mut_ptr().cast(),
+                )
+            },
+            0xc000_000du32 as i32
+        );
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
 }

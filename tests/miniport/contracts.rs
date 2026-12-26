@@ -162,14 +162,10 @@ fn vsync_v3_checks_mappings_and_preserves_other_sources() {
 
 #[test]
 fn the_table_leaves_control_interrupt3_empty_at_either_version() {
-    use nv_win_abi::wddm::registration_version;
-    for (trial, version) in [(None, 0xb004), (Some(0x2700), 0xc004)] {
+    for version in [0xb004, 0xc004] {
         let mut table = Box::<DriverInitializationData>::new_uninit();
         let table = unsafe {
-            DriverInitializationData::init_in_place(
-                table.as_mut_ptr(),
-                registration_version(trial),
-            );
+            DriverInitializationData::init_in_place(table.as_mut_ptr(), version);
             table.assume_init()
         };
         assert_eq!(table.version, version);
@@ -5687,6 +5683,18 @@ fn invoke_dpc(ctx: &mut WddmAdapterContext) {
     crate::host::set_irql(2);
     unsafe { dxgk_ddi_dpc_routine(from_mut(ctx).cast()) };
     crate::host::set_irql(0);
+}
+#[test]
+fn dpc_does_not_read_the_unsynchronized_gsp_session() {
+    let source = include_str!("../../kernel-wddm/src/dxgk.rs");
+    let dpc = source
+        .split("unsafe extern \"system\" fn dxgk_ddi_dpc_routine(")
+        .nth(1)
+        .unwrap()
+        .split("unsafe fn recover_hung_channels(")
+        .next()
+        .unwrap();
+    assert!(!dpc.contains(".gsp_session"));
 }
 fn stage_completion(ctx: &mut WddmAdapterContext, index: usize, fence: u32, finished: bool) -> u32 {
     let lane = &ctx.lanes[index];

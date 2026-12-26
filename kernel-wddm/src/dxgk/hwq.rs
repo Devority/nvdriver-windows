@@ -14,7 +14,7 @@
 pub(crate) mod run;
 
 use super::intr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nv_win_core::scheduler::hw_queue::{Progress, Table};
 
 /// `Trial\HwQueues`, read at device start.
@@ -25,6 +25,28 @@ pub(crate) const ADVERTISE: u32 = 2;
 
 /// Do not advertise until presentation and the scheduler contracts are implemented.
 pub(crate) const SUBMIT_READY: bool = false;
+// This is not a registry switch: failed release, quarantine and invalidation
+// must be resolved before a GPU can safely retain references to queue memory.
+const RESET_AND_INVALIDATION_READY: bool = false;
+static CALLBACKS_READY: AtomicBool = AtomicBool::new(false);
+
+/// Called once after DriverEntry constructs the table, before registration.
+pub(crate) fn set_callbacks(table: &super::DriverInitializationData) {
+    let queues = table.dxgk_ddi_create_hw_queue.is_some()
+        && table.dxgk_ddi_destroy_hw_queue.is_some()
+        && table.dxgk_ddi_submit_command_to_hw_queue.is_some()
+        && table.dxgk_ddi_reset_hw_engine.is_some();
+    let ready = callbacks_present(table.version, queues, &table._reserved_408_480);
+    CALLBACKS_READY.store(ready, Ordering::Release);
+}
+
+fn callbacks_present(version: u32, queues: bool, scheduler: &[super::Pvoid; 15]) -> bool {
+    version >= nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_7
+        && queues
+        && [3, 4, 5, 6, 7, 8, 14]
+            .into_iter()
+            .all(|i| !scheduler[i].is_null())
+}
 
 /// The node whose queues become hardware queues: the 3D engine's first
 /// node. READ in 621.47 (`HANDOFF.md`, 2026-12-24): with hardware
@@ -53,7 +75,11 @@ pub(crate) fn tracking() -> bool {
 
 /// `node` reports that it takes hardware queues.
 pub(crate) fn advertised(node: u32) -> bool {
-    advertised_in(MODE.load(Ordering::Relaxed), SUBMIT_READY, node)
+    advertised_in(
+        MODE.load(Ordering::Relaxed),
+        SUBMIT_READY && CALLBACKS_READY.load(Ordering::Acquire) && RESET_AND_INVALIDATION_READY,
+        node,
+    )
 }
 
 /// Advertising without tracking would send Dxgkrnl to the old model of the
