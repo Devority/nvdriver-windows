@@ -447,7 +447,7 @@ fn a_reset_takes_the_channel_and_the_queue_refuses_work_after_it() {
 }
 
 #[test]
-fn present_on_a_tracked_queue_succeeds_and_writes_nothing() {
+fn present_on_a_tracked_queue_refuses_an_unimplemented_copy() {
     with_adapter(Some(TRACK), |ctx| {
         let mut c = context(ctx, 1, 0);
         let queue = create(&mut c);
@@ -459,7 +459,7 @@ fn present_on_a_tracked_queue_succeeds_and_writes_nothing() {
         let status = unsafe {
             crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), args.as_mut_ptr().cast())
         };
-        assert_eq!(status, 0);
+        assert_eq!(status, NOT_SUPPORTED);
         assert_eq!(args, before);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
@@ -496,10 +496,9 @@ fn waiting_work_of_a_queue_can_be_dropped_and_is_not_finished() {
     assert_eq!(table.in_flight(a), 1);
 }
 
-/// End to end: what `DxgkDdiSignalMonitoredFence` leaves in the buffer of a
-/// present is accepted by the submit callback with the present flag only.
+/// A signal record cannot bypass the hardware-queue readiness guard.
 #[test]
-fn a_signalled_present_buffer_is_submitted_with_the_present_flag() {
+fn a_signalled_present_buffer_is_refused_until_queues_are_ready() {
     with_adapter(Some(TRACK), |ctx| {
         let mut c = context(ctx, 1, 0);
         let queue = create(&mut c);
@@ -539,9 +538,9 @@ fn a_signalled_present_buffer_is_submitted_with_the_present_flag() {
         a.flags = 2;
         assert_eq!(
             unsafe { dxgk_ddi_submit_command_to_hw_queue(adapter, &a) },
-            0
+            NOT_SUPPORTED
         );
-        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 1);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 0);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
 }
@@ -571,7 +570,7 @@ fn a_full_ring_refuses_and_takes_the_value_back() {
         a.dma_buffer_private_data = private.as_mut_ptr().cast();
         a.dma_buffer_private_data_size = 0x400;
         let submit = |ctx: &mut WddmAdapterContext| unsafe {
-            dxgk_ddi_submit_command_to_hw_queue(from_mut(ctx).cast(), &a)
+            crate::dxgk::submit_to_tracked_queue_inner(ctx, h, &a)
         };
         assert_ne!(submit(ctx), 0);
         assert_eq!(ctx.wddm_state.hwq.submitted(h), 0);

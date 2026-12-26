@@ -23,10 +23,8 @@ static MODE: AtomicU32 = AtomicU32::new(0);
 pub(crate) const TRACK: u32 = 1;
 pub(crate) const ADVERTISE: u32 = 2;
 
-/// Queues get a channel and their submissions run, so bit 1 takes effect.
-/// The path has no hardware run yet and presentation through a hardware queue
-/// fails, so `Trial\HwQueues` stays zero by default.
-pub(crate) const SUBMIT_READY: bool = true;
+/// Do not advertise until presentation and the scheduler contracts are implemented.
+pub(crate) const SUBMIT_READY: bool = false;
 
 /// The node whose queues become hardware queues: the 3D engine's first
 /// node. READ in 621.47 (`HANDOFF.md`, 2026-12-24): with hardware

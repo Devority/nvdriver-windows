@@ -1,6 +1,9 @@
 //! The channel of a hardware queue against the firmware of `gsp.rs`.
 use super::*;
-use crate::dxgk::{bind_hw_queue, drain_hw_queues, reset_queue_channels};
+use crate::dxgk::{
+    bind_hw_queue, bind_hw_queue_inner, drain_hw_queues, drain_hw_queues_inner,
+    reset_queue_channels, submit_to_tracked_queue_inner,
+};
 use crate::gsp_session::tests::{gr_replies, gr_setup, graphics_group, Fixture, ENABLE};
 use crate::gsp_session::GspRuntimeSession;
 use crate::hw_exec::{HwExecManager, EXP_GIVEN};
@@ -75,7 +78,9 @@ fn owns_channel(hw: &HwExecManager, key: u32) -> bool {
 fn gr_queue(ctx: &mut WddmAdapterContext) -> (*mut WddmHwQueueWrapper, u32) {
     let mut c = context(ctx, CONTEXT, GR_NODE);
     let queue = create(&mut c);
-    (queue, unsafe { (*queue).handle })
+    let handle = unsafe { (*queue).handle };
+    unsafe { bind_hw_queue_inner(ctx, handle, CONTEXT, GR_NODE) };
+    (queue, handle)
 }
 
 /// A submission whose private data is admitted.
@@ -91,7 +96,7 @@ fn send(ctx: &mut WddmAdapterContext, queue: *mut WddmHwQueueWrapper, progress: 
     a.dma_buffer_size = 0x100;
     a.dma_buffer_private_data = private.as_mut_ptr().cast();
     a.dma_buffer_private_data_size = 0x400;
-    unsafe { dxgk_ddi_submit_command_to_hw_queue(from_mut(ctx).cast(), &a) }
+    unsafe { submit_to_tracked_queue_inner(ctx, (*queue).handle, &a) }
 }
 
 #[test]
@@ -107,7 +112,7 @@ fn a_queue_gets_a_channel_of_its_own_once() {
         assert_eq!(unsafe { (*gsp.hw).channels[i].owner_pid }, 42);
         assert_eq!(sent(ctx), gsp.construction);
         // `DxgkDdiSetRootPageTable` coming second leaves it alone.
-        unsafe { bind_hw_queue(ctx, h, CONTEXT, GR_NODE) };
+        unsafe { bind_hw_queue_inner(ctx, h, CONTEXT, GR_NODE) };
         assert_eq!(unsafe { &*gsp.hw }.find_channel(key), Some(i));
         assert_eq!(sent(ctx), gsp.construction);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
@@ -136,7 +141,7 @@ fn a_channel_setup_that_fails_half_way_is_released() {
 fn a_channel_that_the_table_does_not_take_is_released() {
     with_firmware(None, |ctx, gsp| {
         // A queue that was destroyed while its channel was built.
-        unsafe { bind_hw_queue(ctx, 999, CONTEXT, GR_NODE) };
+        unsafe { bind_hw_queue_inner(ctx, 999, CONTEXT, GR_NODE) };
         let hw = unsafe { &*gsp.hw };
         assert!(sent(ctx) > gsp.construction);
         assert!(!owns_channel(hw, channel_key(999)));
@@ -150,6 +155,7 @@ fn a_stop_request_holds_the_work_and_still_retires_it() {
         let i = unsafe { &*gsp.hw }.find_channel(channel_key(h)).unwrap();
         let before = unsafe { (*gsp.hw).channels[i].gp_put };
         assert_eq!(send(ctx, queue, 1), 0);
+        assert!(!drain_hw_queues_inner(ctx));
         let after_first = unsafe { (*gsp.hw).channels[i].gp_put };
         assert_ne!(after_first, before);
         ctx.oc.set_blocked(true);
@@ -160,11 +166,11 @@ fn a_stop_request_holds_the_work_and_still_retires_it() {
             .sem_cpu_va
             .load(Ordering::Acquire) as *mut u64;
         unsafe { core::ptr::write_volatile(semaphore, 1) };
-        assert!(drain_hw_queues(ctx));
+        assert!(drain_hw_queues_inner(ctx));
         assert_eq!(ctx.wddm_state.hwq.in_flight(h), 1);
         assert_eq!(unsafe { (*gsp.hw).channels[i].gp_put }, after_first);
         ctx.oc.set_blocked(false);
-        assert!(!drain_hw_queues(ctx));
+        assert!(!drain_hw_queues_inner(ctx));
         assert_ne!(unsafe { (*gsp.hw).channels[i].gp_put }, after_first);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
@@ -175,6 +181,13 @@ fn a_reset_stops_a_queue_channel_without_waiting_for_it() {
     with_firmware(None, |ctx, gsp| {
         let (queue, h) = gr_queue(ctx);
         assert_eq!(send(ctx, queue, 1), 0);
+        assert!(!drain_hw_queues_inner(ctx));
+        let i = unsafe { &*gsp.hw }.find_channel(channel_key(h)).unwrap();
+        let sem = unsafe { &*gsp.hw }.channels[i]
+            .sem_dma
+            .as_ref()
+            .unwrap()
+            .as_ptr();
         let first = sent(ctx);
         // No reply to the release: it does not finish.
         unsafe { reset_queue_channels(ctx, Some(GR_NODE)) };
@@ -187,6 +200,44 @@ fn a_reset_stops_a_queue_channel_without_waiting_for_it() {
         // `STOP_CHANNEL` with `bImmediate` = 1.
         assert_eq!((header.cmd, params[0]), (0xa06f_0112, 1));
         assert_eq!(ctx.wddm_state.hwq.state(h), State::Held);
+        let channel = &unsafe { &*gsp.hw }.channels[i];
+        assert!(channel.in_use && channel.stuck);
+        assert!(channel.sem_dma.is_some() && channel.gpfifo_dma.is_some());
+        assert_eq!(channel.sem_dma.as_ref().unwrap().as_ptr(), sem);
+        assert_eq!(channel.sem_cpu_va.load(Ordering::Acquire), 0);
+        unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
+        let channel = &unsafe { &*gsp.hw }.channels[i];
+        assert!(channel.in_use && channel.stuck && channel.sem_dma.is_some());
+        assert_eq!(channel.sem_dma.as_ref().unwrap().as_ptr(), sem);
+    });
+}
+
+#[test]
+fn guarded_access_never_binds_submits_or_drains() {
+    with_firmware(None, |ctx, gsp| {
+        let mut c = context(ctx, CONTEXT, GR_NODE);
+        let queue = create(&mut c);
+        let handle = unsafe { (*queue).handle };
+        assert_eq!(ctx.wddm_state.hwq.binding(handle), None);
+        unsafe { bind_hw_queue(ctx, handle, CONTEXT, GR_NODE) };
+        assert_eq!(sent(ctx), 0);
+        assert_eq!(ctx.wddm_state.hwq.binding(handle), None);
+        assert!(!owns_channel(unsafe { &*gsp.hw }, channel_key(handle)));
+        // Exercise the remaining guards with a channel and runnable work;
+        // the production entry points still use the unchanged readiness gate.
+        unsafe { bind_hw_queue_inner(ctx, handle, CONTEXT, GR_NODE) };
+        let i = unsafe { &*gsp.hw }
+            .find_channel(channel_key(handle))
+            .unwrap();
+        let before = unsafe { (*gsp.hw).channels[i].gp_put };
+        assert_eq!(super::submit(ctx, queue, 1), NOT_SUPPORTED);
+        assert_eq!(ctx.wddm_state.hwq.submitted(handle), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(handle), 0);
+        assert_eq!(send(ctx, queue, 1), 0);
+        assert!(!drain_hw_queues(ctx));
+        assert_eq!(unsafe { (*gsp.hw).channels[i].gp_put }, before);
+        assert!(!drain_hw_queues_inner(ctx));
+        assert_ne!(unsafe { (*gsp.hw).channels[i].gp_put }, before);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
 }

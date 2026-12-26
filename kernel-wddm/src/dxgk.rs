@@ -141,7 +141,8 @@ use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicBool;
 use nv_win_abi::wddm::{
-    is_supported_dxgk_interface_version, QueryAdapterInfoType,
+    is_supported_dxgk_interface_version, registration_version, QueryAdapterInfoType,
+    DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_6, DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_7,
     DRIVER_INITIALIZATION_DATA_SIZE_WDDM3_2, DXGKDDI_INTERFACE_VERSION_WDDM2_0,
     IOCTL_DXGK_INITIALIZE_V1, IOCTL_DXGK_INITIALIZE_V2, UMDRIVERPRIVATE_COMPACT_SIZE,
     UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
@@ -1739,6 +1740,15 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_signal_monitored_fence) == 0x480);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_present_to_hw_queue) == 0x488);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt3) == 0x4c8);
+    // The table ends dxgkrnl reads at 2.6 and 2.7.
+    assert!(
+        offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt3)
+            == DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_6
+    );
+    assert!(
+        offset_of!(DriverInitializationData, _reserved_4d0_608)
+            == DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_7
+    );
 
     assert!(offset_of!(DxgkInterface, device_handle) == 0x08);
     assert!(offset_of!(DxgkInterface, dxgk_cb_get_device_information) == 0x18);
@@ -1837,15 +1847,20 @@ const _: () = {
 // The 621.01 negotiation table includes versions beyond the set of
 // DDIs registered by this miniport. Use the actual registration as the
 // upper bound until the higher-version contracts are implemented.
-const REGISTERED_INTERFACE: u32 = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_6;
+// Written once, in DriverEntry, before dxgkrnl can call the driver.
+static REGISTERED_INTERFACE: AtomicU32 = AtomicU32::new(registration_version(None));
+
+fn registered_interface() -> u32 {
+    REGISTERED_INTERFACE.load(Ordering::Relaxed)
+}
 
 impl DriverInitializationData {
     /// Initializes a zeroed NonPagedPool `DriverInitializationData` in-place (zero stack footprint).
-    pub unsafe fn init_in_place(dst: *mut Self) {
+    pub unsafe fn init_in_place(dst: *mut Self, version: u32) {
         unsafe {
             core::ptr::write_bytes(dst, 0, 1);
             let table = &mut *dst;
-            table.version = REGISTERED_INTERFACE;
+            table.version = version;
             table.dxgk_ddi_add_device = Some(dxgk_ddi_add_device);
             table.dxgk_ddi_start_device = Some(dxgk_ddi_start_device);
             table.dxgk_ddi_stop_device = Some(dxgk_ddi_stop_device);
@@ -1948,7 +1963,10 @@ impl DriverInitializationData {
             table.dxgk_ddi_exchange_pre_start_info = Some(dxgk_ddi_exchange_pre_start_info);
             table.dxgk_ddi_signal_monitored_fence = Some(dxgk_ddi_signal_monitored_fence);
             table.dxgk_ddi_present_to_hw_queue = Some(dxgk_ddi_present_to_hw_queue);
-            table.dxgk_ddi_control_interrupt3 = Some(dxgk_ddi_control_interrupt3);
+            // Slot 0x4c8 stays empty. 2.7 is the first version that reads
+            // it, and a 2.7 driver without it keeps the OS on
+            // ControlInterrupt2 for the life of the adapter, as at 2.6.
+            // MiscCaps.IndependentVidPnVSyncControl is 0 to match.
             table.dxgk_ddi_notify_acpi_event = Some(dxgk_ddi_notify_acpi_event);
             table.dxgk_ddi_query_interface = Some(dxgk_ddi_query_interface);
             table.dxgk_ddi_control_etw_logging = Some(dxgk_ddi_control_etw_logging);
@@ -2122,7 +2140,14 @@ pub unsafe fn initialize_miniport_driver(
     }
 
     let init_data = raw.cast::<DriverInitializationData>();
-    unsafe { DriverInitializationData::init_in_place(init_data) };
+    // PASSIVE_LEVEL in DriverEntry. The registration cannot change later.
+    let trial = unsafe { driver_settings::trial_dword("Wddm") };
+    let version = registration_version(trial);
+    REGISTERED_INTERFACE.store(version, Ordering::Relaxed);
+    if let Some(value) = trial {
+        klog::record(b"TrialWddm", u64::from(value), u64::from(version), 0, 0);
+    }
+    unsafe { DriverInitializationData::init_in_place(init_data, version) };
     let ddi_ver = unsafe { (*init_data).version };
     let status = unsafe { dxgk_initialize(driver_object, registry_path, init_data) };
     klog::record(
@@ -2139,7 +2164,7 @@ pub unsafe fn initialize_miniport_driver(
             c"[nvdriver_wddm] DriverEntry DxgkInitialize(ver=0x%x) -> 0x%08x\n"
                 .as_ptr()
                 .cast(),
-            DXGKDDI_INTERFACE_VERSION_WDDM2_0,
+            ddi_ver,
             status.raw() as u32,
         );
     }
@@ -2773,7 +2798,7 @@ unsafe fn start_runtime(
             ctx.platform.os,
             ctx.physical_device_object,
             ctx.resources.path(),
-            ctx.dxgk_interface.version.min(REGISTERED_INTERFACE),
+            ctx.dxgk_interface.version.min(registered_interface()),
             true,
         );
     }
@@ -2797,7 +2822,7 @@ unsafe fn start_runtime(
         hw.physical = unsafe {
             crate::dma::physical::Callbacks::load(
                 dxgk_interface,
-                REGISTERED_INTERFACE,
+                registered_interface(),
                 ctx.platform,
                 ctx.model.provider(),
             )
@@ -3610,6 +3635,8 @@ unsafe extern "system" fn dxgk_ddi_control_interrupt2(
     }
 }
 
+// Not registered; see init_in_place.
+#[allow(dead_code)]
 unsafe extern "system" fn dxgk_ddi_control_interrupt3(
     miniport_device_context: Pvoid,
     args: *const DxgkArgControlInterrupt3,
@@ -4439,7 +4466,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         ctx.platform.os,
                         ctx.physical_device_object,
                         &UnicodeString::empty(),
-                        requested.min(REGISTERED_INTERFACE),
+                        requested.min(registered_interface()),
                         false,
                     )
                 }
@@ -4973,25 +5000,9 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    // By the WDK contract this only writes the copy of a blt present into the
-    // DMA buffer, which Dxgkrnl then submits to the queue; flips do not come
-    // here. As `DxgkDdiPresent` it writes nothing (blt contents are not
-    // copied on either path); the progress fence is appended by the following
-    // `DxgkDdiSignalMonitoredFence`, so the buffer is not empty.
-    static LOGGED: AtomicU32 = AtomicU32::new(0);
-    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
-        // `DXGKARG_PRESENT`: DMA buffer, size, flags.
-        let p = args.cast::<u8>();
-        let dma = unsafe { core::ptr::read_unaligned(p.cast::<u64>()) };
-        let size = unsafe { core::ptr::read_unaligned(p.add(0x08).cast::<u32>()) };
-        let flags = unsafe { core::ptr::read_unaligned(p.add(0x6c).cast::<u32>()) };
-        klog::record(
-            b"HwQPres",
-            h_hw_queue as u64,
-            u64::from(flags),
-            dma,
-            u64::from(size),
-        );
+    // A successful present must generate the requested copy, not only a fence.
+    if unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).tracked } {
+        return NtStatus::NOT_SUPPORTED.raw();
     }
     NtStatus::SUCCESS.raw()
 }
@@ -6435,12 +6446,16 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
 ///
 /// # Safety
 /// The caller holds `gsp_lock`, at PASSIVE_LEVEL.
-pub(crate) unsafe fn bind_hw_queue(
-    ctx: &mut WddmAdapterContext,
-    handle: u32,
-    context: u32,
-    node: u32,
-) {
+unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32, node: u32) {
+    if !hwq::SUBMIT_READY {
+        return;
+    }
+    unsafe { bind_hw_queue_inner(ctx, handle, context, node) };
+}
+
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn bind_hw_queue_inner(ctx: &mut WddmAdapterContext, handle: u32, context: u32, node: u32) {
     if ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
         return;
     }
@@ -6619,7 +6634,7 @@ impl hwq::run::Channels for QueueChannels<'_> {
 ///
 /// # Safety
 /// The caller holds `gsp_lock` and not `state_lock`, at PASSIVE_LEVEL.
-pub(crate) unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u32>) {
+unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u32>) {
     use nv_win_core::scheduler::hw_queue::CAPACITY;
     // SAFETY: the adapter context of the calling DDI; the fields used here are
     // the ones `gsp_lock` and `state_lock` guard.
@@ -6670,7 +6685,14 @@ pub(crate) unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node
 
 /// Retires finished hardware-queue work and submits what waits. True while
 /// something still waits. Never blocks: usable at DISPATCH_LEVEL.
-pub(crate) fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
+fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
+    if !hwq::SUBMIT_READY || ctx.hw_exec.is_null() {
+        return false;
+    }
+    drain_hw_queues_inner(ctx)
+}
+
+fn drain_hw_queues_inner(ctx: &mut WddmAdapterContext) -> bool {
     if ctx.hw_exec.is_null() {
         return false;
     }
@@ -6697,6 +6719,19 @@ pub(crate) fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
 /// order of the progress values. Dxgkrnl learns of completion from the
 /// progress fence the buffer writes and the node's interrupt.
 unsafe fn submit_to_tracked_queue(
+    ctx: *mut WddmAdapterContext,
+    handle: u32,
+    arg: &DxgkArgSubmitCommandToHwQueue,
+) -> NtStatusRaw {
+    if !hwq::SUBMIT_READY {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    unsafe { submit_to_tracked_queue_inner(ctx, handle, arg) }
+}
+
+/// # Safety
+/// As [`submit_to_tracked_queue`].
+unsafe fn submit_to_tracked_queue_inner(
     ctx: *mut WddmAdapterContext,
     handle: u32,
     arg: &DxgkArgSubmitCommandToHwQueue,
