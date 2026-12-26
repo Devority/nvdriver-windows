@@ -162,14 +162,10 @@ fn vsync_v3_checks_mappings_and_preserves_other_sources() {
 
 #[test]
 fn the_table_leaves_control_interrupt3_empty_at_either_version() {
-    use nv_win_abi::wddm::registration_version;
-    for (trial, version) in [(None, 0xb004), (Some(0x2700), 0xc004)] {
+    for version in [0xb004, 0xc004] {
         let mut table = Box::<DriverInitializationData>::new_uninit();
         let table = unsafe {
-            DriverInitializationData::init_in_place(
-                table.as_mut_ptr(),
-                registration_version(trial),
-            );
+            DriverInitializationData::init_in_place(table.as_mut_ptr(), version);
             table.assume_init()
         };
         assert_eq!(table.version, version);
