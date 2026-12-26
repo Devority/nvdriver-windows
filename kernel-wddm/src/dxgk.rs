@@ -5001,11 +5001,8 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    // A successful present must generate the requested copy, not only a fence.
-    if unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).tracked } {
-        return NtStatus::NOT_SUPPORTED.raw();
-    }
-    NtStatus::SUCCESS.raw()
+    // Neither queue model emits the requested BLT into the DMA buffer yet.
+    NtStatus::NOT_SUPPORTED.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_create_process(

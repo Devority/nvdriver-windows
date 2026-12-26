@@ -462,37 +462,39 @@ fn a_reset_takes_the_channel_and_the_queue_refuses_work_after_it() {
 }
 
 #[test]
-fn present_on_a_tracked_queue_refuses_an_unimplemented_copy() {
-    with_adapter(Some(TRACK), |ctx| {
-        let mut c = context(ctx, 1, 0);
-        let queue = create(&mut c);
-        // `DXGKARG_PRESENT` up to its flags.
-        let mut args = [0u64; 16];
-        args[0] = 0x1234_0000;
-        args[1] = 0x1000;
-        let before = args;
-        let status = unsafe {
-            crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), args.as_mut_ptr().cast())
-        };
-        assert_eq!(status, NOT_SUPPORTED);
-        assert_eq!(args, before);
-        assert_eq!(
-            unsafe {
-                crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), core::ptr::null_mut())
-            },
-            0xc000_000du32 as i32
-        );
-        assert_eq!(
-            unsafe {
-                crate::dxgk::dxgk_ddi_present_to_hw_queue(
-                    core::ptr::null_mut(),
-                    args.as_mut_ptr().cast(),
-                )
-            },
-            0xc000_000du32 as i32
-        );
-        unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
-    });
+fn present_refuses_an_unimplemented_copy_in_both_queue_models() {
+    for mode in [None, Some(TRACK)] {
+        with_adapter(mode, |ctx| {
+            let mut c = context(ctx, 1, 0);
+            let queue = create(&mut c);
+            // `DXGKARG_PRESENT` up to its flags.
+            let mut args = [0u64; 16];
+            args[0] = 0x1234_0000;
+            args[1] = 0x1000;
+            let before = args;
+            let status = unsafe {
+                crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), args.as_mut_ptr().cast())
+            };
+            assert_eq!(status, NOT_SUPPORTED, "mode {mode:?}");
+            assert_eq!(args, before);
+            assert_eq!(
+                unsafe {
+                    crate::dxgk::dxgk_ddi_present_to_hw_queue(queue.cast(), core::ptr::null_mut())
+                },
+                0xc000_000du32 as i32
+            );
+            assert_eq!(
+                unsafe {
+                    crate::dxgk::dxgk_ddi_present_to_hw_queue(
+                        core::ptr::null_mut(),
+                        args.as_mut_ptr().cast(),
+                    )
+                },
+                0xc000_000du32 as i32
+            );
+            assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) }, 0);
+        });
+    }
 }
 
 /// The path of a present: `DxgkDdiSignalMonitoredFence` writes the record and
