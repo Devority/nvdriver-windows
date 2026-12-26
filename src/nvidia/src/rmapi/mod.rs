@@ -3403,8 +3403,13 @@ pub fn fill_node_metadata(
         *dst = c;
     }
     if hw_queues {
-        data[0x44..0x48]
-            .copy_from_slice(&crate::scheduler::hw_queue::NODE_CONTEXT_SCHEDULING.to_le_bytes());
+        // Stock with hardware scheduling on reports 000C0001h on its 3D
+        // node: bit 0 and MaxInFlightHwQueueBuffers 12 (MEASURED, GB202).
+        let flags = crate::scheduler::hw_queue_wire::node_flags(
+            crate::scheduler::hw_queue_wire::NodeKind::Graphics3d,
+            true,
+        );
+        data[0x44..0x48].copy_from_slice(&flags.to_le_bytes());
     }
     data[0x48] = 1;
     Ok(())
@@ -6598,6 +6603,7 @@ pub(crate) mod tests {
             // Hardware queues change the flags word at +44h and nothing else.
             fill_node_metadata(i as u32, true, &mut actual).unwrap();
             expected[0x44] = 1;
+            expected[0x46] = 0x0c;
             assert_eq!(actual, expected);
         }
         let mut guard = [0x55; 0x4a];

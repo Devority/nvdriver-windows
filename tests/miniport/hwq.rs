@@ -253,3 +253,72 @@ fn destroying_a_context_drops_the_queues_dxgkrnl_left() {
         assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(keep.cast()) }, 0);
     });
 }
+
+fn queue_record(flags: u32) -> [u8; 0xB4] {
+    let mut d = [0u8; 0xB4];
+    d[0..4].copy_from_slice(b"ADVN");
+    d[4..8].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    d[8..12].copy_from_slice(&0xB4u32.to_le_bytes());
+    d[12..16].copy_from_slice(b"XDVN");
+    d[0x10..0x14].copy_from_slice(&flags.to_le_bytes());
+    d[0x18..0x20].copy_from_slice(&0x0400_0000u64.to_le_bytes());
+    d[0x20..0x24].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    d
+}
+
+#[test]
+fn a_tracked_queue_validates_the_user_mode_record_as_stock_does() {
+    const INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 7, 0);
+        // The record a D3D12 direct queue sends on stock is accepted.
+        let mut good = queue_record(0x1900);
+        let mut a: DxgkArgCreateHwQueue = unsafe { core::mem::zeroed() };
+        a.private_driver_data_size = 0xB4;
+        a.p_private_driver_data = good.as_mut_ptr().cast();
+        assert_eq!(
+            unsafe { dxgk_ddi_create_hw_queue(from_mut(&mut *c).cast(), &mut a) },
+            0
+        );
+        let q = a.h_hw_queue.cast::<WddmHwQueueWrapper>();
+        assert!(!q.is_null());
+        // Nothing is written back while the queue has no channel.
+        assert_eq!(good, queue_record(0x1900));
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        // A malformed record is refused before a queue exists.
+        for bad in [
+            {
+                let mut d = queue_record(0x900);
+                d[0] = b'X';
+                d
+            },
+            queue_record(0x841),
+            queue_record(0xB00),
+        ] {
+            let mut bad = bad;
+            let mut a: DxgkArgCreateHwQueue = unsafe { core::mem::zeroed() };
+            a.private_driver_data_size = 0xB4;
+            a.p_private_driver_data = bad.as_mut_ptr().cast();
+            assert_eq!(
+                unsafe { dxgk_ddi_create_hw_queue(from_mut(&mut *c).cast(), &mut a) },
+                INVALID_PARAMETER
+            );
+            assert!(a.h_hw_queue.is_null());
+        }
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+    });
+    // With the switch absent the record is not looked at.
+    with_adapter(None, |ctx| {
+        let mut c = context(ctx, 7, 0);
+        let mut bad = queue_record(0x841);
+        let mut a: DxgkArgCreateHwQueue = unsafe { core::mem::zeroed() };
+        a.hw_queue_progress_fence_gpu_va = 0x20000;
+        a.private_driver_data_size = 0xB4;
+        a.p_private_driver_data = bad.as_mut_ptr().cast();
+        assert_eq!(
+            unsafe { dxgk_ddi_create_hw_queue(from_mut(&mut *c).cast(), &mut a) },
+            0
+        );
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(a.h_hw_queue) }, 0);
+    });
+}

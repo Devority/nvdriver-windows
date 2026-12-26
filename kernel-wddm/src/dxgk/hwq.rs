@@ -9,11 +9,24 @@
 //! is what makes Dxgkrnl create hardware queues. It is IGNORED while
 //! [`SUBMIT_READY`] is false.
 //!
-//! BOUNDARY (not derived from stock yet, so not written): which channel a
-//! queue submits on, how the queue's progress fence gets its value, and the
-//! node list without the two software roles. Until then no queue is bound
-//! and a submission to a tracked queue is refused before any register is
-//! written.
+//! What stock does is known now (621.47 on GB202, 2026-12-26; the records
+//! and rules are in `nv_win_core::scheduler::hw_queue_wire`): one channel
+//! group per context, one channel per queue, the GPFIFO ring owned by user
+//! mode, and a submit that writes only the channel's put index and the
+//! doorbell. The queue DDIs validate and log those records here.
+//!
+//! BOUNDARY (still not written, so no queue is bound and a submission to a
+//! tracked queue is refused before any register is written):
+//! - the channel of a queue with a ring at a user-mode GPU address, and the
+//!   put / doorbell write of the submit;
+//! - four reply fields of the queue record whose meaning is only inferred
+//!   (`+5Ch`, `+78h`, `+7Ch`, `+84h`);
+//! - the node list of the mode (no compute or clone nodes; compute work
+//!   goes to node 0) and the second context format user mode then sends;
+//! - asking Windows whether the feature is enabled
+//!   (`DxgkCbIsFeatureEnabled(0)`), without which no node may report it;
+//! - `DxgkDdiResetHwEngine` / `DxgkDdiResumeHwEngine` and the type 0Ch
+//!   fault report.
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// `Trial\HwQueues`, read at device start.
@@ -53,6 +66,48 @@ pub(crate) fn advertised(node: u32) -> bool {
 /// queue DDIs, so it needs both bits.
 pub(crate) const fn advertised_in(mode: u32, ready: bool, node: u32) -> bool {
     ready && node == NODE && mode & (TRACK | ADVERTISE) == TRACK | ADVERTISE
+}
+
+/// The user-mode record of `DxgkDdiCreateHwQueue`, validated as stock
+/// validates it. `Ok(None)`: no record, which stock accepts.
+///
+/// # Safety
+/// `arg.p_private_driver_data` must be readable for
+/// `arg.private_driver_data_size` bytes when it is not null (Dxgkrnl passes
+/// a kernel copy).
+pub(crate) unsafe fn queue_request(
+    arg: &super::DxgkArgCreateHwQueue,
+) -> Result<Option<nv_win_core::scheduler::hw_queue_wire::QueueRequest>, nv_win_abi::NvStatus> {
+    let data = if arg.p_private_driver_data.is_null() || arg.private_driver_data_size == 0 {
+        None
+    } else {
+        Some(unsafe {
+            core::slice::from_raw_parts(
+                arg.p_private_driver_data.cast::<u8>(),
+                arg.private_driver_data_size as usize,
+            )
+        })
+    };
+    nv_win_core::scheduler::hw_queue_wire::parse_queue_request(data)
+}
+
+/// The user-mode record of `DxgkDdiSubmitCommandToHwQueue`.
+///
+/// # Safety
+/// As [`queue_request`], for `arg.dma_buffer_private_data`.
+pub(crate) unsafe fn submission(
+    arg: &super::DxgkArgSubmitCommandToHwQueue,
+) -> Result<nv_win_core::scheduler::hw_queue_wire::Submission, nv_win_abi::NvStatus> {
+    if arg.dma_buffer_private_data.is_null() {
+        return Err(nv_win_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    let data = unsafe {
+        core::slice::from_raw_parts(
+            arg.dma_buffer_private_data.cast::<u8>(),
+            arg.dma_buffer_private_data_size as usize,
+        )
+    };
+    nv_win_core::scheduler::hw_queue_wire::parse_submission(data)
 }
 
 #[cfg(test)]

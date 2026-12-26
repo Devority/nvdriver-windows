@@ -4,6 +4,15 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Hardware queues, second piece: the stock records and rules, still off by default (trial build 20.0.16.2630, host work only)
+
+Issue #153, branch `perf/hwqueue-ddis` (merged with main). Nothing here has run on a card or in the VM. Facts are from the stock 621.47 comparison on the RTX 5090 of 2026-12-26 (static reads `[D]`, captures on stock with hardware scheduling on and off `[T]`).
+
+- What the mode is on stock `[T]`: one context per device on node 0 with `HwQueueSupported`, one channel group per context, one channel per hardware queue (a D3D12 direct queue makes 4, a compute queue 3 more in the same context). Every queue record has bit 11 set: user mode owns the GPFIFO ring and writes its entries and the release of the progress fence itself; the miniport writes only put and the doorbell `[D]`, and nothing for the fence. With the mode on there are 17 nodes and no compute or clone node; only nodes 0 (`000C0001h`) and 4 (`00200001h`) carry the flag. No driver-caps bit changes with the mode.
+- `[V]` New `nv_win_core::scheduler::hw_queue_wire`: the queue-create record (B4h; validation as stock, reply fields `+40h` queue id, `+48h` group id, `+4Ch` channel id, `+50h` entries), the submit record (180h; put, ring address, channel id, linked queues), the check of a kick against the queue's own ring, the GPFIFO entry words, node flags and in-flight limits, the conditions for advertising, the type 0Bh record, the per-channel reset parameters, the destroy rule.
+- Kernel, only with `Trial\HwQueues` bit 0: `DxgkDdiCreateHwQueue` validates the record (malformed: `STATUS_INVALID_PARAMETER`, as stock) and logs the ring (`HwQRing`); the submit logs the kicks user mode asks for (`HwQKick`). Node 0's flags word, if it is ever advertised, is stock's `000C0001h`. `hwq::SUBMIT_READY` stays false: no node is advertised, no queue is bound, a tracked submission is refused before any write.
+- Still at a boundary: the channel with a user-mode ring and the put / doorbell write; four reply fields with inferred meaning (`+5Ch`, `+78h`, `+7Ch`, `+84h`); the node list of the mode and the second context format; `DxgkCbIsFeatureEnabled(0)`; `ResetHwEngine` / `ResumeHwEngine` and the type 0Ch report; which word of the graphics and compute fence releases asks for the interrupt.
+
 ## 2026-12-26 · Hardware queues, first piece: queue bookkeeping behind `Trial\HwQueues`, off by default (trial build 20.0.16.2630, host work only)
 
 Issue #153. Branch `perf/hwqueue-ddis` on main `bd1c2eb`. Nothing here has run on a card or in the VM.

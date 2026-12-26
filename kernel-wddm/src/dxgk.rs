@@ -6230,6 +6230,18 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     // 621.01 1419093DF-3F9 writes the constructor result even when null.
     arg.h_hw_queue = core::ptr::null_mut();
     let tracked = hwq::tracking();
+    // Stock validates the user-mode record before it creates anything and
+    // answers a malformed one with STATUS_INVALID_PARAMETER; no record at
+    // all is accepted (READ in 621.47). Only done for tracked queues, so
+    // the default path is unchanged.
+    let request = if tracked {
+        match unsafe { hwq::queue_request(arg) } {
+            Ok(r) => r,
+            Err(e) => return NtStatus::from_nv_status(e).raw(),
+        }
+    } else {
+        None
+    };
     let handle = {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
@@ -6252,6 +6264,16 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
             arg.hw_queue_progress_fence_gpu_va,
             arg.hw_queue_progress_fence_cpu_va as u64,
         );
+        if let Some(r) = request {
+            // The ring user mode owns: where it is and how long.
+            klog::record(
+                b"HwQRing",
+                u64::from(handle),
+                u64::from(r.flags) | u64::from(r.ring_bytes) << 32,
+                r.ring_va,
+                u64::from(r.ring_handle),
+            );
+        }
     }
     let raw = unsafe {
         ExAllocatePool2(
@@ -6394,7 +6416,22 @@ unsafe fn submit_to_tracked_queue(
             Err(e) => e,
         }
     };
-    if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+    let logged = LOGGED.fetch_add(1, Ordering::Relaxed);
+    if logged < 16 {
+        // Which channels user mode asks to be kicked, and to which put.
+        if let Ok(s) = unsafe { hwq::submission(arg) } {
+            for kick in s.kicks() {
+                klog::record(
+                    b"HwQKick",
+                    u64::from(handle) | u64::from(kick.channel_id) << 32,
+                    u64::from(kick.put) | u64::from(kick.entries) << 32,
+                    kick.ring_va,
+                    u64::from(s.flags) | u64::from(s.gp_count) << 32,
+                );
+            }
+        }
+    }
+    if logged < 16 {
         klog::record(
             b"HwQSub",
             u64::from(handle) | u64::from(status.0) << 32,
