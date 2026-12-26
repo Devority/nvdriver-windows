@@ -27,10 +27,36 @@
 //!   (`DxgkCbIsFeatureEnabled(0)`), without which no node may report it;
 //! - `DxgkDdiResetHwEngine` / `DxgkDdiResumeHwEngine` and the type 0Ch
 //!   fault report.
+#[cfg(not(test))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// `Trial\HwQueues`, read at device start.
+#[cfg(not(test))]
 static MODE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(not(test))]
+fn mode() -> u32 {
+    MODE.load(Ordering::Relaxed)
+}
+#[cfg(not(test))]
+fn set_mode(mode: u32) {
+    MODE.store(mode, Ordering::Relaxed);
+}
+
+// Host tests run in parallel in one process and other test modules call
+// the same queue DDIs, so there the value belongs to the test's thread.
+#[cfg(test)]
+std::thread_local! {
+    static MODE: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn mode() -> u32 {
+    MODE.with(core::cell::Cell::get)
+}
+#[cfg(test)]
+fn set_mode(mode: u32) {
+    MODE.with(|m| m.set(mode));
+}
 
 pub(crate) const TRACK: u32 = 1;
 pub(crate) const ADVERTISE: u32 = 2;
@@ -48,18 +74,18 @@ pub(crate) const NODE: u32 = 0;
 
 pub(crate) fn configure(value: Option<u32>) -> u32 {
     let mode = value.unwrap_or(0) & (TRACK | ADVERTISE);
-    MODE.store(mode, Ordering::Relaxed);
+    set_mode(mode);
     mode
 }
 
 /// The queue DDIs use the table.
 pub(crate) fn tracking() -> bool {
-    MODE.load(Ordering::Relaxed) & TRACK != 0
+    mode() & TRACK != 0
 }
 
 /// `node` reports that it takes hardware queues.
 pub(crate) fn advertised(node: u32) -> bool {
-    advertised_in(MODE.load(Ordering::Relaxed), SUBMIT_READY, node)
+    advertised_in(mode(), SUBMIT_READY, node)
 }
 
 /// Advertising without tracking would send Dxgkrnl to the old model of the

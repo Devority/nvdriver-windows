@@ -8,10 +8,6 @@ use crate::dxgk::{
 use core::ptr::from_mut;
 use nv_win_core::scheduler::hw_queue::State;
 use std::boxed::Box;
-use std::sync::Mutex;
-
-/// `MODE` is one value for the process: the tests that set it take turns.
-static SERIAL: Mutex<()> = Mutex::new(());
 
 const NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 
@@ -20,7 +16,6 @@ fn with_adapter(mode: Option<u32>, f: impl FnOnce(&mut WddmAdapterContext)) {
         rm_pool, DisplayEngine, DxgkInterface, GpuAdapter, MappedBar0, RmServer, SpinLock,
         WddmState,
     };
-    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut storage = Box::<WddmAdapterContext>::new_zeroed();
     let p = storage.as_mut_ptr();
     // SAFETY: the typed objects are written before a reference is made, as in AddDevice
@@ -75,7 +70,6 @@ fn submit(ctx: &mut WddmAdapterContext, queue: *mut WddmHwQueueWrapper, progress
 
 #[test]
 fn mode_keeps_only_its_bits_and_never_advertises_before_submission_exists() {
-    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(configure(None), 0);
     assert!(!tracking());
     assert_eq!(configure(Some(0xffff_fff0)), 0);
