@@ -206,6 +206,23 @@ pub struct DxgkArgCbNotifyInterruptData {
     pub _pad2: u32,
 }
 
+impl DxgkArgCbNotifyInterruptData {
+    /// SchedulingLogInterrupt's node and engine occupy the first two union words.
+    pub fn scheduling_log(node: u32, engine: u32) -> Self {
+        Self {
+            interrupt_type: 15,
+            _pad0: 0,
+            submission_fence_id: node,
+            node_ordinal: engine,
+            engine_ordinal: 0,
+            _pad1: 0,
+            payload_tail: [0; 6],
+            flags: 0,
+            _pad2: 0,
+        }
+    }
+}
+
 const _: () = {
     assert!(size_of::<DxgkArgCbNotifyInterruptData>() == 0x50);
     assert!(offset_of!(DxgkArgCbNotifyInterruptData, _pad1) == 0x14);

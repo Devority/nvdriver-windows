@@ -135,3 +135,29 @@ counter overflow. The record's two reserved dwords remained unchanged.
 portion and has matching tests. It does not publish a callback, notify the
 OS, update the engine's last-event fields, or manage the buffer lifetime.
 Those and the other scheduler path remain prerequisites for a live DDI.
+
+## Notification and lifetime [A], [E]
+
+On threshold, `140e1b550` invokes interface slot `+0x48` with callback
+`140e3ea10`, context `{node: u32, engine: u32, adapter: pointer}`, and
+message number zero. `140e3ea10` returns false for a null context.
+Otherwise it zeroes 0x50 bytes, sets interrupt type 15, puts node and engine
+at `+8` and `+0xc`, and calls `140e4c160`. The latter invokes interface
+slot `+0x80` and atomically sets adapter `+0x4aa8`; `140e4bf50` clears
+that field and calls slot `+0x88`. These match the WDK's
+`DXGK_INTERRUPT_SCHEDULING_LOG_INTERRUPT`, `DxgkCbSynchronizeExecution`,
+`DxgkCbNotifyInterrupt` and `DxgkCbNotifyDpc` layouts.
+
+Four Unicorn probes of `140e3ea10`, intercepting the zero-fill and
+notification calls, cover three node/engine pairs and a null context.
+`DxgkArgCbNotifyInterruptData::scheduling_log` builds the same packet;
+it does not call any OS callback.
+
+There is a second CPU writer, `140e3c0c0`, which takes a different
+spinlock at engine `+0x380`, reads the CPU pointer at `+0x3c0`, and writes
+the same ring. The `14191de70` pointer replacement uses mutex `+0x388`,
+not that spinlock. Their surrounding synchronization and GPU or firmware
+writes are not yet established. In particular, the WDK requires the
+previous GPU log to receive no further entries once
+`DxgkDdiSetSchedulingLogBuffer` returns; pointer replacement alone is not
+proof of that contract. No log-buffer DDI is registered here.
