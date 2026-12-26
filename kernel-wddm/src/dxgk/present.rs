@@ -6,6 +6,7 @@
 
 use super::*;
 use nv_win_core::present::{Copy, Picture, Rect, LEAST_WORDS, NOTHING};
+use nv_win_core::scheduler::monitored_fence::{initialize_present_private, PRIVATE_BYTES};
 
 /// `DXGKARG_PRESENT` up to its flags.
 #[repr(C)]
@@ -25,6 +26,20 @@ struct Present {
     parts: *const Rect,
     interval: u32,
     flags: u32,
+}
+
+/// All of `DXGKARG_PRESENT`, as `DxgkDdiPresentToHwQueue` gets it.
+#[repr(C)]
+struct QueuePresent {
+    present: Present,
+    dma_segment: u32,
+    dma_physical: u64,
+    reserved: usize,
+    dma_va: u64,
+    source_count: u32,
+    target_count: u32,
+    data_size: u32,
+    data: *const u8,
 }
 
 /// `DXGK_PRESENTALLOCATIONINFO`.
@@ -47,6 +62,10 @@ const _: () = {
     assert!(offset_of!(Present, parts) == 0x60);
     assert!(offset_of!(Present, flags) == 0x6c);
     assert!(size_of::<Place>() == 0x20);
+    assert!(size_of::<Present>() == 0x70);
+    assert!(offset_of!(QueuePresent, dma_va) == 0x88);
+    assert!(offset_of!(QueuePresent, data_size) == 0x98);
+    assert!(offset_of!(QueuePresent, data) == 0xa0);
 };
 
 /// `DXGK_PRESENT_SOURCE_INDEX` and `DXGK_PRESENT_DESTINATION_INDEX`.
@@ -85,7 +104,8 @@ pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
     } else {
         unsafe { core::slice::from_raw_parts(a.parts, a.part_count as usize) }
     };
-    let (mut used, mut next) = match unsafe { copy(context, a) } {
+    let node = unsafe { context.cast::<WddmContextWrapper>().as_ref() }.map(|c| c.node_ordinal);
+    let (mut used, mut next) = match unsafe { copy(node, a) } {
         Some(copy) => copy.write(parts, a.multipass as usize, words),
         None => (0, 0),
     };
@@ -108,17 +128,102 @@ pub(super) unsafe fn present(context: Pvoid, args: Pvoid) -> NtStatusRaw {
     NtStatus::SUCCESS.raw()
 }
 
+/// Writes the DMA buffer of a present on a hardware queue.
+///
+/// Only a plain copy between two allocations: 621.47 1419117d0 turns the other
+/// flags it reads into a different request, and 0xc7 bytes of library data can
+/// override the surfaces (141917cbc..d49). Those are refused before anything is written.
+///
+/// # Safety
+/// The arguments of `DxgkDdiPresentToHwQueue`, at PASSIVE_LEVEL, for the live `queue`.
+/// The header of the library data was checked.
+#[inline(never)]
+pub(super) unsafe fn present_to_queue(queue: &WddmHwQueueWrapper, args: Pvoid) -> NtStatusRaw {
+    /// 1419cd34e: replaces the offset once every part is written.
+    const COMPLETE: u32 = 0x0400_0000;
+    const PLAIN_DATA: u32 = 0x1c;
+
+    let q = unsafe { &mut *args.cast::<QueuePresent>() };
+    let a = &mut q.present;
+    if !queue.tracked
+        || a.flags != BLT
+        || (q.data_size != 0 && !q.data.is_null() && q.data_size != PLAIN_DATA)
+    {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let cursor = a.dma_buffer as usize;
+    if cursor == 0 || cursor & 3 != 0 || (a.part_count != 0 && a.parts.is_null()) {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let private = a.private.cast::<u8>();
+    let fresh = cursor & 0xfff == 0;
+    // Stock writes the record without a look at the size.
+    if !private.is_null() && (a.private_size as usize) < if fresh { PRIVATE_BYTES } else { 8 } {
+        return NtStatus::INVALID_PARAMETER.raw();
+    }
+    let Some(copy) = (unsafe { copy(Some(queue.node), a) }) else {
+        return NtStatus::NOT_SUPPORTED.raw();
+    };
+    // `copy` has read both entries.
+    let (from, to) = unsafe { (&*a.allocations.add(SOURCE), &*a.allocations.add(TARGET)) };
+    if from.allocation == to.allocation {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
+    let parts = if a.part_count == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(a.parts, a.part_count as usize) }
+    };
+    let words = unsafe { core::slice::from_raw_parts_mut(a.dma_buffer, a.dma_size as usize / 4) };
+    let mut multipass = a.multipass;
+    let Some((used, complete)) = copy.write_queue_blt(parts, &mut multipass, words) else {
+        return NtStatus::NOT_SUPPORTED.raw();
+    };
+    let bytes = (used * 4) as u32;
+    if !private.is_null() {
+        if fresh {
+            // SAFETY: the DDI gives this many private bytes; a byte array has no alignment.
+            initialize_present_private(
+                unsafe { &mut *private.cast::<[u8; PRIVATE_BYTES]>() },
+                cursor,
+                a.allocations as usize,
+                q.dma_va,
+                queue.adapter as usize,
+                queue.device,
+            );
+        }
+        // 1419185f9..600: a buffer that goes on keeps the count of the command before.
+        let count = unsafe { private.cast::<u32>().add(1) };
+        unsafe { count.write_unaligned(count.read_unaligned().wrapping_add(bytes)) };
+    }
+    core::sync::atomic::fence(Ordering::Release);
+    a.dma_buffer = unsafe { a.dma_buffer.add(used) };
+    a.dma_size -= bytes;
+    if !complete {
+        a.multipass = multipass;
+        return GOES_ON;
+    }
+    a.multipass = COMPLETE;
+    NtStatus::SUCCESS.raw()
+}
+
 /// The copy that is asked for, if it is one that the 2D engine can do.
 #[inline(never)]
-unsafe fn copy(context: Pvoid, a: &Present) -> Option<Copy> {
+unsafe fn copy(node: Option<u32>, a: &Present) -> Option<Copy> {
     static DONE: AtomicU32 = AtomicU32::new(0);
     static REFUSED: AtomicU32 = AtomicU32::new(0);
-    if a.flags & BLT == 0 || a.allocations.is_null() || context.is_null() {
+    let Some(node) = node.filter(|_| a.flags & BLT != 0 && !a.allocations.is_null()) else {
         if REFUSED.fetch_add(1, Ordering::Relaxed) < 16 {
-            klog::record(b"PresNo", u64::from(a.flags), context as u64, 0, 0);
+            klog::record(
+                b"PresNo",
+                u64::from(a.flags),
+                u64::from(node.is_some()),
+                0,
+                0,
+            );
         }
         return None;
-    }
+    };
     let (from, to) = unsafe { (&*a.allocations.add(SOURCE), &*a.allocations.add(TARGET)) };
     let shapes = unsafe {
         [
@@ -127,7 +232,6 @@ unsafe fn copy(context: Pvoid, a: &Present) -> Option<Copy> {
         ]
     };
     // The 2D engine is a part of the graphics engine.
-    let node = unsafe { (*context.cast::<WddmContextWrapper>()).node_ordinal };
     let copy = match shapes.each_ref().map(|s| s.as_ref().and_then(Picture::new)) {
         [Some(source), Some(target)] if node == 0 => Some(Copy {
             from: source,

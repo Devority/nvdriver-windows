@@ -616,6 +616,9 @@ struct WddmHwQueueWrapper {
     fence_mode: nv_win_core::scheduler::monitored_fence::Mode,
     // Only compare this identity with the context supplied by dxgkrnl.
     owner: usize,
+    /// `WddmContextWrapper::device` and `node_ordinal` of the owner.
+    device: usize,
+    node: u32,
     fence_cpu_va: AtomicU64,
     fence_gpu_va: AtomicU64,
     /// `handle` is a handle of `WddmState::hwq` (`Trial\HwQueues`), not of
@@ -5029,8 +5032,7 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
             }
         }
     }
-    // Neither queue model emits the requested BLT into the DMA buffer yet.
-    NtStatus::NOT_SUPPORTED.raw()
+    unsafe { present::present_to_queue(&*h_hw_queue.cast::<WddmHwQueueWrapper>(), args) }
 }
 
 unsafe extern "system" fn dxgk_ddi_create_process(
@@ -6370,6 +6372,8 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         (*w).handle = handle;
         (*w).fence_mode = nv_win_core::rmapi::monitored_fence_mode(cw.node_ordinal);
         (*w).owner = h_context as usize;
+        (*w).device = cw.device;
+        (*w).node = cw.node_ordinal;
         (*w).fence_cpu_va = AtomicU64::new(0);
         (*w).fence_gpu_va = AtomicU64::new(0);
         (*w).tracked = tracked;
