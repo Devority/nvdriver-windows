@@ -493,10 +493,9 @@ fn waiting_work_of_a_queue_can_be_dropped_and_is_not_finished() {
     assert_eq!(table.in_flight(a), 1);
 }
 
-/// End to end: what `DxgkDdiSignalMonitoredFence` leaves in the buffer of a
-/// present is accepted by the submit callback with the present flag only.
+/// A signal record cannot bypass the hardware-queue readiness guard.
 #[test]
-fn a_signalled_present_buffer_is_submitted_with_the_present_flag() {
+fn a_signalled_present_buffer_is_refused_until_queues_are_ready() {
     with_adapter(Some(TRACK), |ctx| {
         let mut c = context(ctx, 1, 0);
         let queue = create(&mut c);
@@ -536,9 +535,9 @@ fn a_signalled_present_buffer_is_submitted_with_the_present_flag() {
         a.flags = 2;
         assert_eq!(
             unsafe { dxgk_ddi_submit_command_to_hw_queue(adapter, &a) },
-            0
+            NOT_SUPPORTED
         );
-        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 1);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 0);
         unsafe { dxgk_ddi_destroy_hw_queue(queue.cast()) };
     });
 }

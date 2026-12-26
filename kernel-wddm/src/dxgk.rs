@@ -6447,6 +6447,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
 /// # Safety
 /// The caller holds `gsp_lock`, at PASSIVE_LEVEL.
 unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32, node: u32) {
+    if !hwq::SUBMIT_READY {
+        return;
+    }
     if ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
         return;
     }
@@ -6677,7 +6680,7 @@ unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u3
 /// Retires finished hardware-queue work and submits what waits. True while
 /// something still waits. Never blocks: usable at DISPATCH_LEVEL.
 fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
-    if ctx.hw_exec.is_null() {
+    if !hwq::SUBMIT_READY || ctx.hw_exec.is_null() {
         return false;
     }
     let Some(_gsp_guard) = GspLockGuard::try_acquire(unsafe { &*(&raw const ctx.gsp_lock) }) else {
@@ -6707,6 +6710,9 @@ unsafe fn submit_to_tracked_queue(
     handle: u32,
     arg: &DxgkArgSubmitCommandToHwQueue,
 ) -> NtStatusRaw {
+    if !hwq::SUBMIT_READY {
+        return NtStatus::NOT_SUPPORTED.raw();
+    }
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     let ctx = unsafe { &mut *ctx };
     let progress = arg.hw_queue_progress_fence_id;
