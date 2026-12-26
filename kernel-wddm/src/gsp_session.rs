@@ -3807,4 +3807,4 @@ fn log_fault_registers(bar0: &MappedBar0) {
 
 #[cfg(test)]
 #[path = "../../tests/miniport/gsp.rs"]
-mod tests;
+pub(crate) mod tests;

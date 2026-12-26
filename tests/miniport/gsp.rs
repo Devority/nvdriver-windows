@@ -2,15 +2,15 @@
 //! with BAR and coherent allocations backed only by the host test heap.
 use super::*;
 
-struct Fixture {
-    session: *mut GspRuntimeSession,
-    bar: MappedBar0,
+pub(crate) struct Fixture {
+    pub(crate) session: *mut GspRuntimeSession,
+    pub(crate) bar: MappedBar0,
 }
 impl Fixture {
     fn new() -> Self {
         Self::with_bar(0x112000)
     }
-    fn with_bar(size: u32) -> Self {
+    pub(crate) fn with_bar(size: u32) -> Self {
         let session = unsafe { GspRuntimeSession::alloc_uninit() };
         assert!(!session.is_null());
         let bar = unsafe {
@@ -2529,7 +2529,7 @@ std::thread_local! {
 
 const PROMOTE: u32 = 0x2080_012b;
 const TOKEN: u32 = 0xc36f_0108;
-const ENABLE: u32 = 0xa06c_0101;
+pub(crate) const ENABLE: u32 = 0xa06c_0101;
 const SHARE: u32 = 0x9067;
 
 fn graphics_channel(g: u32, a: u32) -> [(u32, u32, u32); 8] {
@@ -2545,7 +2545,7 @@ fn graphics_channel(g: u32, a: u32) -> [(u32, u32, u32); 8] {
     ]
 }
 
-fn graphics_group(g: u32, a: u32) -> std::vec::Vec<(u32, u32, u32)> {
+pub(crate) fn graphics_group(g: u32, a: u32) -> std::vec::Vec<(u32, u32, u32)> {
     let mut packets = std::vec![(0xa06c, g, 234), (SHARE, g + 1, g)];
     packets.extend(graphics_channel(g, a));
     // The primary channel also creates the group's context images.
@@ -2553,7 +2553,7 @@ fn graphics_group(g: u32, a: u32) -> std::vec::Vec<(u32, u32, u32)> {
     packets
 }
 
-fn gr_replies(
+pub(crate) fn gr_replies(
     f: &mut Fixture,
     g: u32,
     packets: &[(u32, u32, u32)],
@@ -2614,7 +2614,7 @@ fn gr_replies(
     }
 }
 
-fn gr_setup(s: &mut GspRuntimeSession, hw: &mut crate::hw_exec::HwExecManager) {
+pub(crate) fn gr_setup(s: &mut GspRuntimeSession, hw: &mut crate::hw_exec::HwExecManager) {
     use nv_win_core::rmapi::engines::EngineInventory;
     s.static_info.internal_client = 123;
     s.static_info.internal_device = 234;

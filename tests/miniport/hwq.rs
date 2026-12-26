@@ -11,6 +11,9 @@ use nv_win_core::scheduler::hw_queue::State;
 use std::boxed::Box;
 use std::sync::Mutex;
 
+#[path = "hwq_channel.rs"]
+mod channel;
+
 /// `MODE` is one value for the process: the tests that set it take turns.
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -574,3 +577,38 @@ fn a_signalled_present_buffer_is_refused_until_queues_are_ready() {
 
 #[repr(C, align(4096))]
 struct Page([u8; 0x1000]);
+
+#[test]
+fn a_full_ring_refuses_and_takes_the_value_back() {
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 0xc000_0001, 0);
+        let q = create(&mut c);
+        let h = unsafe { (*q).handle };
+        ctx.wddm_state.hwq.bind(h, 0x55);
+        for i in 0..run::RING as u64 {
+            assert!(ctx.hwq_run.push(u32::MAX, 0x55, i, 0x1_0000, 0x100));
+        }
+        let mut private = [0u8; 0x400];
+        private[..4].copy_from_slice(&nv_win_abi::wddm::NVL_ESC_SIGNATURE.to_le_bytes());
+        private[6] = 1;
+        private[0xc] = 0x10;
+        let mut a: DxgkArgSubmitCommandToHwQueue = unsafe { core::mem::zeroed() };
+        a.h_hw_queue = q.cast();
+        a.hw_queue_progress_fence_id = 7;
+        a.dma_buffer_virtual_address = 0x10_0000;
+        a.dma_buffer_size = 0x100;
+        a.dma_buffer_private_data = private.as_mut_ptr().cast();
+        a.dma_buffer_private_data_size = 0x400;
+        let submit = |ctx: &mut WddmAdapterContext| unsafe {
+            crate::dxgk::submit_to_tracked_queue_inner(ctx, h, &a)
+        };
+        assert_ne!(submit(ctx), 0);
+        assert_eq!(ctx.wddm_state.hwq.submitted(h), 0);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(h), 0);
+        // With room again the same value is taken.
+        ctx.hwq_run.forget(u32::MAX);
+        assert_eq!(submit(ctx), 0);
+        assert_eq!(ctx.wddm_state.hwq.submitted(h), 7);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+    });
+}

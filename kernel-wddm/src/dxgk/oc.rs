@@ -113,6 +113,12 @@ impl Shared {
         self.blocked.load(Ordering::Acquire) != 0
     }
 
+    /// What the watchdog's stop request does.
+    #[cfg(test)]
+    pub(crate) fn set_blocked(&self, stop: bool) {
+        self.blocked.store(u32::from(stop), Ordering::Release);
+    }
+
     /// Counts a refused submission; returns how many there have been.
     pub(crate) fn count_refused(&self) -> u32 {
         self.refused.fetch_add(1, Ordering::Relaxed).wrapping_add(1)

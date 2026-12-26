@@ -6451,6 +6451,12 @@ unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32,
     if !hwq::SUBMIT_READY {
         return;
     }
+    unsafe { bind_hw_queue_inner(ctx, handle, context, node) };
+}
+
+/// # Safety
+/// As [`bind_hw_queue`].
+unsafe fn bind_hw_queue_inner(ctx: &mut WddmAdapterContext, handle: u32, context: u32, node: u32) {
     if ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
         return;
     }
@@ -6684,6 +6690,13 @@ fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
     if !hwq::SUBMIT_READY || ctx.hw_exec.is_null() {
         return false;
     }
+    drain_hw_queues_inner(ctx)
+}
+
+fn drain_hw_queues_inner(ctx: &mut WddmAdapterContext) -> bool {
+    if ctx.hw_exec.is_null() {
+        return false;
+    }
     let Some(_gsp_guard) = GspLockGuard::try_acquire(unsafe { &*(&raw const ctx.gsp_lock) }) else {
         return true;
     };
@@ -6714,6 +6727,16 @@ unsafe fn submit_to_tracked_queue(
     if !hwq::SUBMIT_READY {
         return NtStatus::NOT_SUPPORTED.raw();
     }
+    unsafe { submit_to_tracked_queue_inner(ctx, handle, arg) }
+}
+
+/// # Safety
+/// As [`submit_to_tracked_queue`].
+unsafe fn submit_to_tracked_queue_inner(
+    ctx: *mut WddmAdapterContext,
+    handle: u32,
+    arg: &DxgkArgSubmitCommandToHwQueue,
+) -> NtStatusRaw {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     let ctx = unsafe { &mut *ctx };
     let progress = arg.hw_queue_progress_fence_id;
