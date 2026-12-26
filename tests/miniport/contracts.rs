@@ -4590,7 +4590,10 @@ fn queue_present_refuses_a_second_outer_pass_before_writing() {
         with_target_flags(0, flags, |queue, h| {
             let mut c = QueuePresentCall::new(h, 1);
             let args = c.args;
-            assert_eq!(c.call(from_mut(queue).cast()), NtStatus::NOT_SUPPORTED.raw());
+            assert_eq!(
+                c.call(from_mut(queue).cast()),
+                NtStatus::NOT_SUPPORTED.raw()
+            );
             assert_eq!(c.args, args);
             assert!(c.dma.iter().all(|&w| w == 0xcdcd_cdcd));
             assert!(c.private.iter().all(|&b| b == 0xcd));
