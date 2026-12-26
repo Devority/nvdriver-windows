@@ -4973,25 +4973,9 @@ unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     if h_hw_queue.is_null() || args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    // By the WDK contract this only writes the copy of a blt present into the
-    // DMA buffer, which Dxgkrnl then submits to the queue; flips do not come
-    // here. As `DxgkDdiPresent` it writes nothing (blt contents are not
-    // copied on either path); the progress fence is appended by the following
-    // `DxgkDdiSignalMonitoredFence`, so the buffer is not empty.
-    static LOGGED: AtomicU32 = AtomicU32::new(0);
-    if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
-        // `DXGKARG_PRESENT`: DMA buffer, size, flags.
-        let p = args.cast::<u8>();
-        let dma = unsafe { core::ptr::read_unaligned(p.cast::<u64>()) };
-        let size = unsafe { core::ptr::read_unaligned(p.add(0x08).cast::<u32>()) };
-        let flags = unsafe { core::ptr::read_unaligned(p.add(0x6c).cast::<u32>()) };
-        klog::record(
-            b"HwQPres",
-            h_hw_queue as u64,
-            u64::from(flags),
-            dma,
-            u64::from(size),
-        );
+    // A successful present must generate the requested copy, not only a fence.
+    if unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).tracked } {
+        return NtStatus::NOT_SUPPORTED.raw();
     }
     NtStatus::SUCCESS.raw()
 }
