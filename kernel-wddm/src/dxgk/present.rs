@@ -180,7 +180,10 @@ pub(super) unsafe fn present_to_queue(queue: &WddmHwQueueWrapper, args: Pvoid) -
     ) else {
         return NtStatus::NOT_SUPPORTED.raw();
     };
-    if from_backing == to_backing
+    // The encoder writes one pass. A paired destination needs a second
+    // dispatch even when the first pass consumed every rectangle.
+    if unsafe { allocation::paired(to_backing) }
+        || from_backing == to_backing
         || from_size == 0
         || to_size == 0
         || (from.address < to_end && to.address < from_end)

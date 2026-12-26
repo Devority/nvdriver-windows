@@ -4532,12 +4532,21 @@ impl QueuePresentCall {
 
 /// Two linear 64x64 A8R8G8B8 openings and a queue of node `node`.
 fn with_queue_surfaces(node: u32, f: impl FnOnce(&mut WddmHwQueueWrapper, [Pvoid; 2]) + Send) {
-    with_adapter(|ctx| {
+    with_target_flags(node, 0, f);
+}
+
+fn with_target_flags(
+    node: u32,
+    flags: u64,
+    f: impl FnOnce(&mut WddmHwQueueWrapper, [Pvoid; 2]) + Send,
+) {
+    with_adapter(move |ctx| {
         ctx.access.bind();
         let d = create_owner_device(from_mut(ctx).cast(), null_mut(), 0).unwrap();
         let mut h = [null_mut(); 2];
-        for h in &mut h {
+        for (h, attrs) in h.iter_mut().zip([0, flags]) {
             let mut p = private_allocation([1; 3]);
+            p[0x10..0x18].copy_from_slice(&attrs.to_le_bytes());
             for (at, n) in [
                 (0x28, 7u32),
                 (0x30, 64),
@@ -4573,6 +4582,20 @@ fn with_queue_surfaces(node: u32, f: impl FnOnce(&mut WddmHwQueueWrapper, [Pvoid
         assert_eq!(unsafe { dxgk_ddi_destroy_device(d) }, 0);
         assert_eq!(crate::host::pool_balance(), 0);
     });
+}
+
+#[test]
+fn queue_present_refuses_a_second_outer_pass_before_writing() {
+    for flags in [1 << 26, 1 << 52, (1 << 26) | (1 << 52)] {
+        with_target_flags(0, flags, |queue, h| {
+            let mut c = QueuePresentCall::new(h, 1);
+            let args = c.args;
+            assert_eq!(c.call(from_mut(queue).cast()), NtStatus::NOT_SUPPORTED.raw());
+            assert_eq!(c.args, args);
+            assert!(c.dma.iter().all(|&w| w == 0xcdcd_cdcd));
+            assert!(c.private.iter().all(|&b| b == 0xcd));
+        });
+    }
 }
 
 #[test]
