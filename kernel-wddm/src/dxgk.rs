@@ -6435,7 +6435,12 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
 ///
 /// # Safety
 /// The caller holds `gsp_lock`, at PASSIVE_LEVEL.
-unsafe fn bind_hw_queue(ctx: &mut WddmAdapterContext, handle: u32, context: u32, node: u32) {
+pub(crate) unsafe fn bind_hw_queue(
+    ctx: &mut WddmAdapterContext,
+    handle: u32,
+    context: u32,
+    node: u32,
+) {
     if ctx.hw_exec.is_null() || ctx.gsp_session.is_null() {
         return;
     }
@@ -6614,7 +6619,7 @@ impl hwq::run::Channels for QueueChannels<'_> {
 ///
 /// # Safety
 /// The caller holds `gsp_lock` and not `state_lock`, at PASSIVE_LEVEL.
-unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u32>) {
+pub(crate) unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u32>) {
     use nv_win_core::scheduler::hw_queue::CAPACITY;
     // SAFETY: the adapter context of the calling DDI; the fields used here are
     // the ones `gsp_lock` and `state_lock` guard.
@@ -6665,7 +6670,7 @@ unsafe fn reset_queue_channels(adapter: *mut WddmAdapterContext, node: Option<u3
 
 /// Retires finished hardware-queue work and submits what waits. True while
 /// something still waits. Never blocks: usable at DISPATCH_LEVEL.
-fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
+pub(crate) fn drain_hw_queues(ctx: &mut WddmAdapterContext) -> bool {
     if ctx.hw_exec.is_null() {
         return false;
     }
