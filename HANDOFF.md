@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Graphics stall vector: stock's method service, and counters that outlive the log (issue #277, trial build 20.0.16.2637, host work only)
+
+Branch `fix/gr-exception-service`, merged with main `dab2982`. Follows the entry below.
+
+- MEASURED (RTX 5090, build 20.0.16.2635 = `3738ce6` + #343 + #416, `Trial\GrException` = 1): the route took (`400154h` = `800000C0h`, `B81218h` = 1, `B81608h` = 8), and within about 3 minutes of desktop use GSP-RM was fatal: `SetRootPT`, `HwVaAl` b = `62h`, `RootFail`, D3D12 device creation `887A0005h` in every process; no bugcheck. Without the value, same build: none of it, d3d12 16/16, cuda 6/6. The klog ring had wrapped over the cause.
+- INFERRED: the engine stops at methods it leaves to the driver (`400100h` = `10h`; three in the stock round, each `400704h` = `10B0h`, `400708h` = 1). With the route on the host and the vector masked after the first, nothing answered them.
+- Change: `400100h` = `10h` alone gets stock's service in the interrupt routine, the 36 traced accesses in order (`nv_win_core::gpu::gr_exception::service_method`; table in `perf/traces/2026-12-26-stock-nowait-gr-exception/README.md`), and the vector stays enabled. Another method or other data: the same without `423D0Ch` <- `00040000h` (INFERRED choice: acknowledged without effect rather than left standing), counted apart, klog `GrMthd`. Exceptions and any other value: held off and reported as before. More than 64 interrupts in 100 ms: held off, the thread answers one per 100 ms.
+- Evidence without the log: `IOCTL_NV_ADMIN_GR_STATE` (`0x08DE00FC`, read-only, no lock, answers while GSP-RM is fatal), 26 words, `python tools\gr_state.py [count [interval_s]]`: start and route, interrupts, methods, other methods, exceptions, unknown values, holds, re-enables, bursts, last `400100h` / `400108h`, last method and data, and why GSP-RM is fatal (`fatal` 1 = its own event with the function, 2 = three requests unanswered with the three functions newest first, the sequence number, expired waits). `GspFatal` kind 2 now carries the two earlier functions in d.
+- [V] offline only: core and miniport tests. Not run on the card. First run: `GrException` = 1, `gr_state.py 600 1` to a file from logon; expect `start=routed route_after=800000c0`, `methods` rising by a few, `holds=0`, `fatal=no` over 10 minutes of desktop use, then d3d12 16/16 and cuda 6/6. If `methods_other` or `unknown` is not 0, `last_method` / `last_data` / `last_unknown` say what to look up in stock next.
+
 ## 2026-12-26 · Graphics exception on the host: route and report, behind `Trial\GrException` (issue #277, trial build 20.0.16.2633, host work only)
 
 Branch `fix/gr-exception-service` on main `66fe970`. Facts: `perf/traces/2026-12-26-stock-nowait-gr-exception/README.md`.

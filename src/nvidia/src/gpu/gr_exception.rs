@@ -167,8 +167,123 @@ impl Status {
     }
 }
 
+/// `400100h` bit 4: the engine stopped at a method it does not execute
+/// itself and waits for the driver (three times in the traced round, each
+/// with `400704h` = `10B0h` and `400708h` = 1).
+pub const INTR_METHOD: u32 = 0x0000_0010;
+/// The stopped method's address word and its data.
+pub const METHOD_ADDR: u32 = 0x0040_0704;
+pub const METHOD_DATA: u32 = 0x0040_0708;
+/// The one method the trace shows stock handling, and its data.
+pub const METHOD_TRACED: u32 = 0x10b0;
+pub const METHOD_TRACED_DATA: u32 = 1;
+/// Written with `METHOD_EFFECT_VALUE` in that handling; reads 0 before each
+/// of the three writes.
+pub const METHOD_EFFECT: u32 = 0x0042_3d0c;
+pub const METHOD_EFFECT_VALUE: u32 = 0x0004_0000;
+/// Written with 1 as the last write of both services.
+pub const RETRIGGER: u32 = 0x0040_0158;
+/// GPCs stock reads `5x2638h` of in the traced round (GB202: 12 in the
+/// litter, one floorswept).
+pub const GPCS_TRACED: u32 = 11;
+
+/// One method service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Method {
+    /// `400704h` and `400708h` as read.
+    pub addr: u32,
+    pub data: u32,
+    /// The method and data of the trace: the traced effect was written.
+    /// Otherwise the method was acknowledged without an effect.
+    pub traced: bool,
+    /// `400100h` after the service.
+    pub after: u32,
+}
+
+/// What `service_method` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Serviced {
+    Method(Method),
+    /// `400100h` no longer read `10h` alone (the word): only stock's first
+    /// two accesses of `400500h` were made, which its exception service
+    /// makes too.
+    Not(u32),
+}
+
+/// Stock's service of `400100h` = `10h`, every access of the traced one in
+/// its order with its values (MEASURED, three identical instances of 36
+/// accesses after the leaf acknowledge, 2026-12-26):
+///
+/// 1. read `400500h` (0), `400500h` <- 0
+/// 2. read `400100h` (`10h`)
+/// 3. read `400704h` (`10B0h`), `400714h`, `400208h`, `404200h`, `400708h`
+///    (1), `40070Ch`, `400110h`, `409B00h`, `409B78h`, `409B5Ch`
+/// 4. read `400500h` (0), `400500h` <- `00010000h`
+/// 5. read `400700h`, `409638h`, `5x2638h` of each GPC (all 5), `423D0Ch` (0)
+/// 6. `423D0Ch` <- `00040000h`
+/// 7. `400100h` <- `10h`, read `400100h` (0)
+/// 8. read `400500h` (`00010000h`), `400500h` <- `00010001h`
+/// 9. `400158h` <- 1, read `400100h` (0)
+///
+/// Every read is kept, also those whose value is not used here: which of
+/// them stock's decisions depend on is not known, none is known to be
+/// free of effect, and they cost microseconds three times a round. The
+/// values written are the trace's, not derived from the reads (the reads
+/// of `400500h` were 0, 0 and `00010000h` each time, so the trace does
+/// not tell a literal from a modified read).
+///
+/// INFERRED, not in the trace: for another method or other data, step 6
+/// is left out and the rest is done, so the engine goes on without the
+/// method's effect instead of standing still; the caller counts and
+/// reports those.
+pub fn service_method(bar: &mut impl super::MmioAccess, gpcs: u32) -> Serviced {
+    let _ = bar.read32(ACCESS);
+    bar.write32(ACCESS, 0);
+    let intr = bar.read32(INTR);
+    if intr != INTR_METHOD {
+        return Serviced::Not(intr);
+    }
+    let addr = bar.read32(METHOD_ADDR);
+    let _ = bar.read32(0x0040_0714);
+    let _ = bar.read32(0x0040_0208);
+    let _ = bar.read32(0x0040_4200);
+    let data = bar.read32(METHOD_DATA);
+    let _ = bar.read32(0x0040_070c);
+    let _ = bar.read32(0x0040_0110);
+    let _ = bar.read32(CURRENT);
+    let _ = bar.read32(0x0040_9b78);
+    let _ = bar.read32(0x0040_9b5c);
+    let _ = bar.read32(ACCESS);
+    bar.write32(ACCESS, 0x0001_0000);
+    let _ = bar.read32(0x0040_0700);
+    let _ = bar.read32(0x0040_9638);
+    let mut gpc = 0;
+    while gpc < gpcs {
+        let _ = bar.read32(0x0050_2638 + gpc * 0x1_0000);
+        gpc += 1;
+    }
+    let _ = bar.read32(METHOD_EFFECT);
+    let traced = addr & 0x3ffc == METHOD_TRACED && data == METHOD_TRACED_DATA;
+    if traced {
+        bar.write32(METHOD_EFFECT, METHOD_EFFECT_VALUE);
+    }
+    bar.write32(INTR, INTR_METHOD);
+    let _ = bar.read32(INTR);
+    let _ = bar.read32(ACCESS);
+    bar.write32(ACCESS, 0x0001_0001);
+    bar.write32(RETRIGGER, 1);
+    let after = bar.read32(INTR);
+    Serviced::Method(Method {
+        addr,
+        data,
+        traced,
+        after,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -239,5 +354,144 @@ mod tests {
         assert_eq!(PROLOGUE[7], CURRENT);
         assert_eq!(PROLOGUE[10], EXCEPTION);
         assert_eq!(PROLOGUE[11], GPC_PENDING);
+    }
+
+    /// Records every access; `400100h` clears by the write of its bit and
+    /// `400500h` holds what is written.
+    #[derive(Default)]
+    struct Engine {
+        words: std::collections::BTreeMap<u32, u32>,
+        log: core::cell::RefCell<std::vec::Vec<(char, u32, u32)>>,
+    }
+
+    impl crate::gpu::MmioAccess for Engine {
+        fn read32(&self, offset: u32) -> u32 {
+            let v = self.words.get(&offset).copied().unwrap_or(0);
+            self.log.borrow_mut().push(('R', offset, v));
+            v
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) {
+            self.log.borrow_mut().push(('W', offset, value));
+            match offset {
+                INTR => *self.words.entry(INTR).or_default() &= !value,
+                ACCESS => {
+                    self.words.insert(ACCESS, value);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn stopped(addr: u32, data: u32) -> Engine {
+        let mut e = Engine::default();
+        e.words.insert(INTR, INTR_METHOD);
+        e.words.insert(METHOD_ADDR, addr);
+        e.words.insert(METHOD_DATA, data);
+        e.words.insert(0x0040_0208, 0x40);
+        e.words.insert(0x0040_4200, 0xce97);
+        e.words.insert(CURRENT, 0x807e_fbb1);
+        e.words.insert(0x0040_9638, 5);
+        for gpc in 0..GPCS_TRACED {
+            e.words.insert(0x0050_2638 + gpc * 0x1_0000, 5);
+        }
+        e
+    }
+
+    /// The 36 accesses of the trace after `B81018h` <- 1 (16:34:55.017354
+    /// to .017855), in order, with their values.
+    #[test]
+    fn the_method_service_is_the_traced_sequence() {
+        let mut e = stopped(0x10b0, 1);
+        let done = service_method(&mut e, GPCS_TRACED);
+        assert_eq!(
+            done,
+            Serviced::Method(Method {
+                addr: 0x10b0,
+                data: 1,
+                traced: true,
+                after: 0
+            })
+        );
+        let mut want = std::vec![
+            ('R', 0x40_0500, 0),
+            ('W', 0x40_0500, 0),
+            ('R', 0x40_0100, 0x10),
+            ('R', 0x40_0704, 0x10b0),
+            ('R', 0x40_0714, 0),
+            ('R', 0x40_0208, 0x40),
+            ('R', 0x40_4200, 0xce97),
+            ('R', 0x40_0708, 1),
+            ('R', 0x40_070c, 0),
+            ('R', 0x40_0110, 0),
+            ('R', 0x40_9b00, 0x807e_fbb1),
+            ('R', 0x40_9b78, 0),
+            ('R', 0x40_9b5c, 0),
+            ('R', 0x40_0500, 0),
+            ('W', 0x40_0500, 0x1_0000),
+            ('R', 0x40_0700, 0),
+            ('R', 0x40_9638, 5),
+        ];
+        for gpc in 0..11 {
+            want.push(('R', 0x50_2638 + gpc * 0x1_0000, 5));
+        }
+        want.extend([
+            ('R', 0x42_3d0c, 0),
+            ('W', 0x42_3d0c, 0x4_0000),
+            ('W', 0x40_0100, 0x10),
+            ('R', 0x40_0100, 0),
+            ('R', 0x40_0500, 0x1_0000),
+            ('W', 0x40_0500, 0x1_0001),
+            ('W', 0x40_0158, 1),
+            ('R', 0x40_0100, 0),
+        ]);
+        assert_eq!(want.len(), 36);
+        assert_eq!(*e.log.borrow(), want);
+    }
+
+    /// Another method, or other data: acknowledged, the engine's access
+    /// opened again, and the traced effect not written.
+    #[test]
+    fn another_method_is_acknowledged_without_the_traced_effect() {
+        for (addr, data) in [(0x10b4, 1), (0x10b0, 0), (0x0001_10b0, 2)] {
+            let mut e = stopped(addr, data);
+            let Serviced::Method(m) = service_method(&mut e, GPCS_TRACED) else {
+                panic!("serviced");
+            };
+            assert_eq!((m.addr, m.data, m.traced, m.after), (addr, data, false, 0));
+            let log = e.log.borrow();
+            assert!(!log.iter().any(|a| a.0 == 'W' && a.1 == METHOD_EFFECT));
+            assert_eq!(log.len(), 35);
+            assert_eq!(log[log.len() - 3], ('W', ACCESS, 0x1_0001));
+        }
+        // The subchannel bits above the method do not change which it is.
+        let mut e = stopped(0x0003_10b0, 1);
+        assert!(matches!(
+            service_method(&mut e, GPCS_TRACED),
+            Serviced::Method(Method { traced: true, .. })
+        ));
+    }
+
+    /// An exception beside the method, or nothing: only the two accesses
+    /// of `400500h` that stock's exception service makes as well.
+    #[test]
+    fn anything_but_the_method_alone_is_left_to_the_caller() {
+        for word in [0x0020_0010, 0x0020_0000, 0, 0x100, u32::MAX, 0xbadf_1200] {
+            let mut e = stopped(0x10b0, 1);
+            e.words.insert(INTR, word);
+            assert_eq!(service_method(&mut e, GPCS_TRACED), Serviced::Not(word));
+            assert_eq!(
+                *e.log.borrow(),
+                [('R', ACCESS, 0), ('W', ACCESS, 0), ('R', INTR, word)]
+            );
+        }
+    }
+
+    /// The GPC reads follow the count given: 25 accesses with none.
+    #[test]
+    fn the_gpc_reads_follow_the_count() {
+        let mut e = stopped(0x10b0, 1);
+        let _ = service_method(&mut e, 0);
+        assert_eq!(e.log.borrow().len(), 25);
     }
 }

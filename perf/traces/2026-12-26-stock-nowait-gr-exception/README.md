@@ -67,3 +67,36 @@ Each of the 1,868 interrupt cycles of the trace (`B81600h` read) acknowledges le
 writes the fault buffer's GET pointer `B83008h` (2 before the fault, 714 times; 3 after it, 1,154 times): stock
 writes GET itself, whether or not a fault is queued. Not visible in a BAR0 trace: any RM control or firmware
 message, and what the host tells Dxgkrnl.
+
+## The method service (`400100h` = `00000010h`), complete
+
+Three instances in the trace (16:34:55.017, 16:35:32.100, 16:35:32.138), identical in every access and value
+except `409B00h` (`807EFBB1h`, `807EFBDAh`, `807EFBB4h`). 36 accesses after `B81018h` <- 1, 0.5 ms:
+
+| # | access | value |
+|---|---|---|
+| 1 | read `400500h` | 0 |
+| 2 | `400500h` <- | 0 |
+| 3 | read `400100h` | `10h` |
+| 4..13 | read `400704h`, `400714h`, `400208h`, `404200h`, `400708h`, `40070Ch`, `400110h`, `409B00h`, `409B78h`, `409B5Ch` | `10B0h`, 0, `40h`, `CE97h`, 1, 0, 0, (context), 0, 0 |
+| 14 | read `400500h` | 0 |
+| 15 | `400500h` <- | `00010000h` |
+| 16, 17 | read `400700h`, `409638h` | 0, 5 |
+| 18..28 | read `502638h`, `512638h` ... `5A2638h` (11 GPCs) | 5 each |
+| 29 | read `423D0Ch` | 0 |
+| 30 | `423D0Ch` <- | `00040000h` |
+| 31 | `400100h` <- | `10h` |
+| 32 | read `400100h` | 0 |
+| 33 | read `400500h` | `00010000h` |
+| 34 | `400500h` <- | `00010001h` |
+| 35 | `400158h` <- | 1 |
+| 36 | read `400100h` | 0 |
+
+INFERRED from the words: bit 4 of `400100h` is the engine stopped at a method it leaves to the driver;
+`400704h` = `10B0h` is that method and `400708h` = 1 its data; `423D0Ch` <- `00040000h` is what stock does for
+it. Only this method and this data occur in the trace.
+
+MEASURED on this driver, 2026-12-26 (build 20.0.16.2635, `Trial\GrException` = 1, vector routed to the host
+and masked after the first of these): within about 3 minutes of desktop use GSP-RM stopped answering, the
+session went fatal and every new context failed; without the value, same build, no failure. The driver
+therefore gives these stock's service (`nv_win_core::gpu::gr_exception::service_method`).

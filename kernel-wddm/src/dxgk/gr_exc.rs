@@ -11,21 +11,32 @@
 //! What this does (bit 0 of the value): at the point where the completion
 //! thread may touch the tree it moves the route to the host, as stock has
 //! it, and enables that one vector. The interrupt routine acknowledges the
-//! leaf bit as stock does, reads the status words stock's routine reads
-//! first, and masks the vector, because the engine keeps its exception
-//! until it is serviced or reset and this driver does neither here. The
-//! completion thread logs the status (`GrExc` for an exception, `GrIntr`
-//! for another interrupt of the vector, `GrExcP`) and enables the vector
-//! again once the engine has nothing pending (after the reset that
-//! Dxgkrnl's timeout asks for). While the vector is held off the thread
-//! looks every 100 ms and reports an exception that appears meanwhile.
+//! leaf bit as stock does and then, by what `400100h` holds:
 //!
-//! Not as stock, and the boundary of this change: stock's service itself
-//! (96,982 register accesses in the traced round, see the module above) is
-//! not reproduced, the engine's access switch `400500h` is not touched,
-//! and the faulting channel is not reported to Dxgkrnl from here. With the
-//! switch on, an exception is therefore seen at once and logged with the
-//! engine's context, and recovery is still the timeout path.
+//! - `10h`, a method the engine stopped at: stock's service of it, access
+//!   for access (`gr_exception::service_method`), and the vector stays
+//!   enabled. Measured on hardware on 2026-12-26: with the route on the
+//!   host and these left pending behind a masked vector, GSP-RM stopped
+//!   answering within minutes and every new context failed.
+//! - an exception (`00200000h`), or any other value: the status words
+//!   stock's routine reads first are kept and the vector is masked,
+//!   because the engine keeps that interrupt until it is serviced or reset
+//!   and this driver does neither here. The completion thread logs the
+//!   status (`GrExc` for an exception, `GrIntr` for anything else,
+//!   `GrExcP`) and enables the vector again once the engine has nothing
+//!   pending (after the reset that Dxgkrnl's timeout asks for). While the
+//!   vector is held off the thread looks every 100 ms, services a method
+//!   that waits alone, and reports an exception that appears meanwhile.
+//!
+//! Not as stock, and the boundary of this change: stock's exception
+//! service (96,982 register accesses in the traced round, see the module
+//! above) is not reproduced, and the faulting channel is not reported to
+//! Dxgkrnl from here. With the switch on, an exception is therefore seen
+//! at once and logged with the engine's context, and recovery is still
+//! the timeout path.
+//!
+//! What happened is kept in counters that do not depend on the kernel
+//! log (`report`, `IOCTL_NV_ADMIN_GR_STATE`, `tools/gr_state.py`).
 //!
 //! Start, stop and the re-enable run under the interrupt lock, like the
 //! completion interrupt's (`intr::State`), whose enable clears every leaf
@@ -62,8 +73,58 @@ pub(crate) enum Start {
     Closed,
 }
 
-/// Records of each kind (exception, other) per device start.
+/// Records of each kind per device start.
 pub(crate) const LOG_LIMIT: u32 = 16;
+
+/// The kinds of record `may_log` counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Log {
+    Exception,
+    Other,
+    Method,
+}
+
+/// Interrupts of the vector the interrupt routine answers in 100 ms (the
+/// thread opens a new window). Beyond it the vector is held off and the
+/// thread answers, ten times a second. Stock took three in a round of 72 s.
+pub(crate) const BURST: u32 = 64;
+
+/// Words of the state report (`IOCTL_NV_ADMIN_GR_STATE`), all `u32`,
+/// little endian, in this order.
+pub(crate) const STATE_WORDS: usize = 26;
+/// Word 0.
+pub(crate) const STATE_VERSION: u32 = 1;
+
+// Word indices of the report that this module keeps (`State::words`).
+/// 0 not tried, 1 routed, 2 refused, 3 no route, 4 device stopping.
+const W_START: usize = 0;
+const W_ROUTE_BEFORE: usize = 1;
+const W_ROUTE_AFTER: usize = 2;
+/// Interrupts of the vector taken by the interrupt routine.
+const W_INTERRUPTS: usize = 3;
+/// Method services with the traced method and data.
+const W_METHODS: usize = 4;
+/// Other methods, acknowledged without an effect.
+const W_METHODS_OTHER: usize = 5;
+const W_EXCEPTIONS: usize = 6;
+/// Values of `400100h` that are neither.
+const W_UNKNOWN: usize = 7;
+/// The leaf bit with `400100h` = 0.
+const W_EMPTY: usize = 8;
+/// Times the vector was held off, and enabled again.
+const W_HOLDS: usize = 9;
+const W_REARMS: usize = 10;
+/// Times the burst limit held the vector off.
+const W_BURSTS: usize = 11;
+/// `400100h` and `400108h` at the last hold or look.
+const W_LAST_INTR: usize = 12;
+const W_LAST_EXCEPTION: usize = 13;
+/// `400704h` and `400708h` of the last method.
+const W_LAST_METHOD: usize = 14;
+const W_LAST_DATA: usize = 15;
+/// The last `400100h` that was neither a method nor an exception.
+const W_LAST_UNKNOWN: usize = 16;
+const KEPT: usize = 17;
 
 /// What the thread's look at a held-off vector found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,8 +151,14 @@ pub(crate) struct State {
     armed: AtomicBool,
     /// The exception of the current hold has been reported.
     told: AtomicBool,
-    /// Records written since the device start: exceptions, others.
-    logged: [AtomicU32; 2],
+    /// Records written since the device start, by `Log`.
+    logged: [AtomicU32; 3],
+    /// The counters of the report.
+    words: [AtomicU32; KEPT],
+    /// Interrupts answered in the current window.
+    burst: AtomicU32,
+    /// Method services the thread has logged.
+    methods_logged: AtomicU32,
     /// The route word before the move, to put back at the stop.
     before: AtomicU32,
     /// Leaf in bits 8..15, bit in bits 0..7.
@@ -114,7 +181,10 @@ impl State {
             closed: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             told: AtomicBool::new(false),
-            logged: [AtomicU32::new(0), AtomicU32::new(0)],
+            logged: [const { AtomicU32::new(0) }; 3],
+            words: [const { AtomicU32::new(0) }; KEPT],
+            burst: AtomicU32::new(0),
+            methods_logged: AtomicU32::new(0),
             before: AtomicU32::new(0),
             vector: AtomicU32::new(0),
             held: AtomicBool::new(false),
@@ -132,17 +202,120 @@ impl State {
         self.taken.store(0, Ordering::Relaxed);
         self.reported.store(0, Ordering::Relaxed);
         self.told.store(false, Ordering::Relaxed);
-        for n in &self.logged {
+        for n in self.logged.iter().chain(&self.words) {
             n.store(0, Ordering::Relaxed);
         }
+        self.burst.store(0, Ordering::Relaxed);
+        self.methods_logged.store(0, Ordering::Relaxed);
         self.armed.store(false, Ordering::SeqCst);
         self.closed.store(false, Ordering::SeqCst);
     }
 
     /// Whether one more record of this kind may be written: `LOG_LIMIT` of
     /// each kind per device start of this adapter.
-    pub(crate) fn may_log(&self, exception: bool) -> bool {
-        self.logged[usize::from(!exception)].fetch_add(1, Ordering::Relaxed) < LOG_LIMIT
+    pub(crate) fn may_log(&self, kind: Log) -> bool {
+        self.logged[kind as usize].fetch_add(1, Ordering::Relaxed) < LOG_LIMIT
+    }
+
+    fn count(&self, word: usize) {
+        self.words[word].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn set(&self, word: usize, value: u32) {
+        self.words[word].store(value, Ordering::Relaxed);
+    }
+
+    fn word(&self, word: usize) -> u32 {
+        self.words[word].load(Ordering::Relaxed)
+    }
+
+    /// The state report: `STATE_WORDS` words, or `None` for a buffer that
+    /// is too small. Atomics only. `fatal`: the session's
+    /// `fatal_words`, zero without a session.
+    ///
+    /// | word | meaning |
+    /// |---|---|
+    /// | 0 | version (1) |
+    /// | 1 | `Trial\GrException` as read at the device start |
+    /// | 2 | bit 0 live, bit 1 held off, bit 2 stopping, bit 3 armed |
+    /// | 3 | start: 0 not tried, 1 routed, 2 refused, 3 no route, 4 stopping |
+    /// | 4, 5 | `400154h` before and after the start |
+    /// | 6 | interrupts of the vector taken |
+    /// | 7 | method services (`400100h` = `10h`) with the traced method |
+    /// | 8 | other methods, acknowledged without an effect |
+    /// | 9 | exceptions |
+    /// | 10 | other values of `400100h` |
+    /// | 11 | the leaf bit with `400100h` = 0 |
+    /// | 12, 13 | times held off, times enabled again |
+    /// | 14 | times the burst limit held it off |
+    /// | 15, 16 | `400100h` and `400108h` at the last hold or look |
+    /// | 17, 18 | `400704h` and `400708h` of the last method |
+    /// | 19 | the last other value of `400100h` |
+    /// | 20 | GSP-RM fatal: 0 no, 1 by its own event, 2 three requests unanswered |
+    /// | 21..23 | the event's function, or the three functions, newest first |
+    /// | 24 | sequence number of that event or of the third request |
+    /// | 25 | waits that expired since the firmware started |
+    pub(crate) fn report(&self, out: &mut [u8], fatal: [u32; 6]) -> Option<usize> {
+        let out = out.get_mut(..STATE_WORDS * 4)?;
+        let flags = u32::from(self.live())
+            | u32::from(self.held()) << 1
+            | u32::from(self.closed.load(Ordering::Relaxed)) << 2
+            | u32::from(self.armed.load(Ordering::Relaxed)) << 3;
+        let head = [STATE_VERSION, MODE.load(Ordering::Relaxed), flags];
+        let words = head
+            .into_iter()
+            .chain(self.words.iter().map(|w| w.load(Ordering::Relaxed)))
+            .chain(fatal);
+        for (slot, word) in out.chunks_exact_mut(4).zip(words) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        Some(STATE_WORDS * 4)
+    }
+
+    /// The thread opens a new window of `BURST` interrupts.
+    pub(crate) fn window(&self) {
+        self.burst.store(0, Ordering::Relaxed);
+    }
+
+    /// A method service the thread has not logged yet: address, data,
+    /// services with the traced method, other methods.
+    pub(crate) fn take_method(&self) -> Option<(u32, u32, u32, u32)> {
+        let (traced, other) = (self.word(W_METHODS), self.word(W_METHODS_OTHER));
+        let n = traced.wrapping_add(other);
+        if self.methods_logged.swap(n, Ordering::Relaxed) == n {
+            return None;
+        }
+        Some((
+            self.word(W_LAST_METHOD),
+            self.word(W_LAST_DATA),
+            traced,
+            other,
+        ))
+    }
+
+    /// Stock's service of a stopped method. Returns `400100h` afterwards.
+    fn method(&self, bar: &mut impl MmioAccess) -> u32 {
+        match gr::service_method(bar, gr::GPCS_TRACED) {
+            gr::Serviced::Method(m) => {
+                self.set(W_LAST_METHOD, m.addr);
+                self.set(W_LAST_DATA, m.data);
+                self.count(if m.traced { W_METHODS } else { W_METHODS_OTHER });
+                m.after
+            }
+            gr::Serviced::Not(word) => word,
+        }
+    }
+
+    /// Counts what holds the vector off and keeps the words.
+    fn note(&self, status: Status) {
+        self.set(W_LAST_INTR, status.intr);
+        self.set(W_LAST_EXCEPTION, status.exception);
+        if status.exception_pending() {
+            self.count(W_EXCEPTIONS);
+        } else if status.intr != gr::INTR_METHOD {
+            self.count(W_UNKNOWN);
+            self.set(W_LAST_UNKNOWN, status.intr);
+        }
     }
 
     /// The completion thread is about to ask for the start. Published
@@ -182,10 +355,7 @@ impl State {
     /// interrupt lock. Also the way to apply the enables again after the
     /// completion interrupt's start cleared every leaf enable.
     pub(crate) fn enable(&self, bar: &mut impl MmioAccess) -> Start {
-        if self.closed.load(Ordering::SeqCst) {
-            return Start::Closed;
-        }
-        if self.live() {
+        if self.live() && !self.closed.load(Ordering::SeqCst) {
             let v = self.where_();
             if !self.held() {
                 bar.write32(LEAF_EN_SET + 4 * v.leaf, v.mask());
@@ -196,6 +366,26 @@ impl State {
                 before: self.before.load(Ordering::Relaxed),
                 after: now,
             };
+        }
+        let start = self.start(bar);
+        let (kind, before, after) = match start {
+            Start::Routed { before, after } => (1, before, after),
+            Start::Refused { before, after } => (2, before, after),
+            Start::NoRoute(word) => (3, word, word),
+            Start::Closed => (4, 0, 0),
+        };
+        // A refusal at the stop does not replace what the start found.
+        if start != Start::Closed || self.word(W_START) == 0 {
+            self.set(W_START, kind);
+            self.set(W_ROUTE_BEFORE, before);
+            self.set(W_ROUTE_AFTER, after);
+        }
+        start
+    }
+
+    fn start(&self, bar: &mut impl MmioAccess) -> Start {
+        if self.closed.load(Ordering::SeqCst) {
+            return Start::Closed;
         }
         let before = bar.read32(gr::ROUTE);
         let Some(v) = gr::vector(before) else {
@@ -213,7 +403,7 @@ impl State {
         self.before.store(before, Ordering::Relaxed);
         self.vector.store(v.leaf << 8 | v.bit, Ordering::Release);
         self.held.store(false, Ordering::Release);
-        // A bit left pending from before the move is not an exception of
+        // A bit left pending from before the move is not an interrupt of
         // this start.
         bar.write32(LEAF + 4 * v.leaf, v.mask());
         bar.write32(LEAF_EN_SET + 4 * v.leaf, v.mask());
@@ -253,18 +443,40 @@ impl State {
             bar.write32(LEAF_EN_CLEAR + 4 * v.leaf, v.mask());
             // Stock's first write of its service.
             bar.write32(leaf, v.mask());
-            self.status[0].store(bar.read32(gr::INTR), Ordering::Relaxed);
-            self.status[1].store(bar.read32(gr::EXCEPTION), Ordering::Relaxed);
-            self.status[2].store(bar.read32(gr::GPC_PENDING), Ordering::Relaxed);
-            self.status[3].store(bar.read32(gr::CURRENT), Ordering::Relaxed);
-            let exception = Status {
-                intr: self.status[0].load(Ordering::Relaxed),
-                ..Status::default()
+            self.count(W_INTERRUPTS);
+            // Not stock's: one read ahead of its sequence, to tell the
+            // method service (which begins with `400500h`) from the rest.
+            let mut intr = bar.read32(gr::INTR);
+            let within = self.burst.fetch_add(1, Ordering::Relaxed) < BURST;
+            if !within {
+                self.count(W_BURSTS);
+            } else if intr == gr::INTR_METHOD {
+                intr = self.method(bar);
+            } else if intr == 0 {
+                self.count(W_EMPTY);
             }
-            .exception_pending();
-            self.told.store(exception, Ordering::Release);
-            self.held.store(true, Ordering::Release);
-            self.taken.fetch_add(1, Ordering::AcqRel);
+            if within && intr == 0 {
+                // Answered: the vector stays enabled.
+                bar.write32(LEAF_EN_SET + 4 * v.leaf, v.mask());
+            } else {
+                let status = Status {
+                    intr,
+                    exception: bar.read32(gr::EXCEPTION),
+                    gpc_pending: bar.read32(gr::GPC_PENDING),
+                    current: bar.read32(gr::CURRENT),
+                };
+                self.status[0].store(status.intr, Ordering::Relaxed);
+                self.status[1].store(status.exception, Ordering::Relaxed);
+                self.status[2].store(status.gpc_pending, Ordering::Relaxed);
+                self.status[3].store(status.current, Ordering::Relaxed);
+                self.note(status);
+                self.count(W_HOLDS);
+                self.told
+                    .store(status.exception_pending(), Ordering::Release);
+                self.held.store(true, Ordering::Release);
+                self.taken.fetch_add(1, Ordering::AcqRel);
+            }
+            // The thread logs both kinds.
             self.fired.store(true, Ordering::Release);
         }
         bar.write32(TOP_EN_CLEAR, v.subtree());
@@ -298,18 +510,21 @@ impl State {
     }
 
     /// The thread's look at a held-off vector. Under the interrupt lock.
-    /// The vector is enabled again only when the engine has nothing
-    /// pending at all: it also carries interrupts that are no exception
-    /// (`400100h` = `10h` in the trace), which stock clears in its service
-    /// and this driver does not, and one of those left pending would be
-    /// taken again at once. A word that cannot be read keeps it held.
+    /// A method that waits alone (held off by the burst limit, or stopped
+    /// at after a reset) gets stock's service here. The vector is enabled
+    /// again only when the engine then has nothing pending at all: what
+    /// this driver does not clear would be taken again at once. A word
+    /// that cannot be read keeps it held.
     pub(crate) fn rearm(&self, bar: &mut impl MmioAccess) -> Rearm {
         if !self.live() || !self.held() || self.closed.load(Ordering::SeqCst) {
             return Rearm::Idle;
         }
-        let intr = bar.read32(gr::INTR);
+        let mut intr = bar.read32(gr::INTR);
         if intr == u32::MAX || intr >> 16 == 0xbadf {
             return Rearm::Held(intr);
+        }
+        if intr == gr::INTR_METHOD {
+            intr = self.method(bar);
         }
         if intr != 0 {
             let status = Status {
@@ -319,6 +534,7 @@ impl State {
                 current: bar.read32(gr::CURRENT),
             };
             if status.exception_pending() && !self.told.swap(true, Ordering::AcqRel) {
+                self.note(status);
                 return Rearm::Exception(status);
             }
             return Rearm::Held(intr);
@@ -328,6 +544,7 @@ impl State {
         bar.write32(LEAF + 4 * v.leaf, v.mask());
         self.told.store(false, Ordering::Release);
         self.held.store(false, Ordering::Release);
+        self.count(W_REARMS);
         bar.write32(LEAF_EN_SET + 4 * v.leaf, v.mask());
         bar.write32(TOP_EN_SET, v.subtree());
         Rearm::Enabled

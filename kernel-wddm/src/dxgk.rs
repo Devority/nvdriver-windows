@@ -5332,11 +5332,24 @@ unsafe fn gr_exception_pass(ptr: *mut WddmAdapterContext, tried: &mut bool, held
     if let Some((n, status)) = gr.take() {
         unsafe { gr_exception_report(ptr, n, status) };
     }
-    if gr.held() {
-        let now = unsafe { KeQueryUnbiasedInterruptTime() };
-        // Every 100 ms while the engine has something pending.
-        if now.saturating_sub(*held_since) >= 1_000_000 {
-            *held_since = now;
+    if let Some((addr, data, traced, other)) = gr.take_method() {
+        if gr.may_log(gr_exc::Log::Method) {
+            klog::record(
+                b"GrMthd",
+                u64::from(addr),
+                u64::from(data),
+                u64::from(traced),
+                u64::from(other),
+            );
+        }
+    }
+    let now = unsafe { KeQueryUnbiasedInterruptTime() };
+    // Every 100 ms: a new window for the interrupt routine, and a look
+    // at a vector that is held off.
+    if now.saturating_sub(*held_since) >= 1_000_000 {
+        *held_since = now;
+        gr.window();
+        if gr.held() {
             match unsafe { intr_switch_report(ptr, IntrSwitch::GrRearm) }.1 {
                 gr_exc::Rearm::Enabled => klog::record(b"GrExcOn", 0, 0, 0, 0),
                 // Appeared while the vector was held off: number 0.
@@ -5359,7 +5372,12 @@ unsafe fn gr_exception_report(
     status: nv_win_core::gpu::gr_exception::Status,
 ) {
     let exception = status.exception_pending();
-    if !unsafe { &(*ptr).gsp_lock.gr_exc }.may_log(exception) {
+    let kind = if exception {
+        gr_exc::Log::Exception
+    } else {
+        gr_exc::Log::Other
+    };
+    if !unsafe { &(*ptr).gsp_lock.gr_exc }.may_log(kind) {
         return;
     }
     klog::record(
