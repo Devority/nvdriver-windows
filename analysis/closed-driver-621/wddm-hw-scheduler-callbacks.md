@@ -105,3 +105,33 @@ These are only entry points and effects. The message recipient, log-buffer
 writer and synchronization needed before unmapping the old buffer remain
 unresolved; these notes do not justify registering a callback or enabling
 hardware queues.
+
+## CPU log writer and lock [A]
+
+`14191d940` writes to the CPU buffer at engine `+0x3c0`. Its first dword
+is the next index, the second is a wrapping counter, and the qword at `+8`
+is the entry count. Entry `index` starts at buffer `+0x20 + index*0x20`.
+In this order the function writes zero at entry `+8` (dword), its fourth
+argument at `+0x10` (qword), its second at `+0x18` (dword), and its third
+at `+0` (qword); the other bytes are not written. It increments the index,
+increments the wrapping counter and sets the index to zero when the new
+index reaches the count, then stores the index. If the new index equals
+engine `+0x3d0`, it calls `140e1b550` with `140e3ea10` and node/engine
+values. Afterwards it stores the third argument at engine `+0x688` and the
+sign-extended second argument at `+0x680`. A debug-enabled path can break
+on a decreasing third argument or repeated second argument.
+
+The decoded direct calls to `14191d940` are in `140e3baf0` and
+`14191da80`. The former acquires engine mutex `+0x388` before examining
+buffer `+0x3c0` and calling either writer; `14191da80` is itself called
+inside that locked path. `14191de70` takes the same mutex when replacing
+or clearing the CPU and GPU pointers. This establishes serialization for
+these CPU paths, not quiescence of GPU or firmware accesses.
+
+Three Unicorn probes of the original instructions, with the notification
+call intercepted, cover ordinary advance, threshold match, and wrap with
+counter overflow. The record's two reserved dwords remained unchanged.
+`src/nvidia/src/scheduler/hw_log.rs` implements just the checked ring-write
+portion and has matching tests. It does not publish a callback, notify the
+OS, update the engine's last-event fields, or manage the buffer lifetime.
+Those and the other scheduler path remain prerequisites for a live DDI.

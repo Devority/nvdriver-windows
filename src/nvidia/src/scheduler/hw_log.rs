@@ -1,0 +1,140 @@
+//! The CPU scheduler-log ring writes at 621.47 `14191d973..9d2`.
+//! The caller must hold the engine mutex; notification and buffer lifetime
+//! are separate and must be established before this can be used by a DDI.
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub index: u32,
+    pub wraps: u32,
+    pub count: u64,
+    pub reserved: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub timestamp: u64,
+    pub zero: u32,
+    pub reserved0: u32,
+    pub context: u64,
+    pub kind: u32,
+    pub reserved1: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Header>() == 32);
+    assert!(core::mem::size_of::<Record>() == 32);
+};
+
+/// Write one record and return whether the new index reached the threshold.
+/// Invalid or incomplete rings are refused without writing.
+pub fn append(
+    header: &mut Header,
+    records: &mut [Record],
+    threshold: u32,
+    kind: u32,
+    timestamp: u64,
+    context: u64,
+) -> Option<bool> {
+    if header.count == 0
+        || header.count > records.len() as u64
+        || u64::from(header.index) >= header.count
+        || u64::from(threshold) >= header.count
+    {
+        return None;
+    }
+    let record = &mut records[header.index as usize];
+    record.zero = 0;
+    record.context = context;
+    record.kind = kind;
+    record.timestamp = timestamp;
+    let next = header.index.wrapping_add(1);
+    header.index = if u64::from(next) >= header.count {
+        header.wraps = header.wraps.wrapping_add(1);
+        0
+    } else {
+        next
+    };
+    Some(header.index == threshold)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_wraps_and_notifies_like_621() {
+        const EMPTY: Record = Record {
+            timestamp: 0xcccc_cccc_cccc_cccc,
+            zero: 0xcccc_cccc,
+            reserved0: 0xcccc_cccc,
+            context: 0xcccc_cccc_cccc_cccc,
+            kind: 0xcccc_cccc,
+            reserved1: 0xcccc_cccc,
+        };
+        let expected = Record {
+            timestamp: 0x1122_3344_5566_7788,
+            zero: 0,
+            context: 0xaabb_ccdd_eeff_0011,
+            kind: u32::MAX,
+            ..EMPTY
+        };
+        for (index, wraps, threshold, next, next_wraps, notify) in [
+            (0, 3, 2, 1, 3, false),
+            (1, 3, 2, 2, 3, true),
+            (2, u32::MAX, 0, 0, 0, true),
+        ] {
+            let mut h = Header {
+                index,
+                wraps,
+                count: 3,
+                reserved: [7, 8],
+            };
+            let mut r = [EMPTY; 3];
+            assert_eq!(
+                append(
+                    &mut h,
+                    &mut r,
+                    threshold,
+                    u32::MAX,
+                    expected.timestamp,
+                    expected.context
+                ),
+                Some(notify)
+            );
+            assert_eq!(
+                (h.index, h.wraps, h.count, h.reserved),
+                (next, next_wraps, 3, [7, 8])
+            );
+            for (i, record) in r.iter().enumerate() {
+                assert_eq!(*record, if i == index as usize { expected } else { EMPTY });
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_ring_without_writes() {
+        let entry = Record {
+            timestamp: 1,
+            zero: 2,
+            reserved0: 3,
+            context: 4,
+            kind: 5,
+            reserved1: 6,
+        };
+        for (index, count, threshold) in [(0, 0, 0), (0, 2, 0), (1, 1, 0), (0, 1, 1)] {
+            let mut h = Header {
+                index,
+                wraps: 7,
+                count,
+                reserved: [8, 9],
+            };
+            let before = h;
+            let mut r = [entry];
+            assert_eq!(append(&mut h, &mut r, threshold, 0, 0, 0), None);
+            assert_eq!(h, before);
+            assert_eq!(r, [entry]);
+        }
+    }
+}
