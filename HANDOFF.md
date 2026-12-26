@@ -9,7 +9,7 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 Branch `fix/oc-watchdog-hold`. Hardware run of main `a47e2fe` (build 20.0.16.2626): 7.1 to 7.9 pass; two findings acted on here.
 
 - A back off is held at least 10 s (`MIN_BACK_OFF_MS`, `Limits::hold_ms`); `Trial\OcHoldMs` replaces it inside 2 to 60 s with the test bit. Measured without it: 4 back offs / 4 restores in 6.3 s under a bursty compute load (55.4, 49.0, 55.2, 51.5 ... C at a 55 C threshold). The stop threshold, the still-rising comparison and a lost sensor are unchanged during the hold.
-- `Trial\OcForce` 8 (test value): step 1 reported done without refusing, the refusal begins after step 2. Reason: `OcStopCh a=0` in 5 stops out of 5, so step 2's channel teardown has never run on the card.
+- `Trial\OcForce` 8 (test value, as merged to main by #352 `FORCE_SKIP_STEP1_BLOCK`): step 1 reported done without refusing, the refusal begins when step 2 begins, in the same tick as the channel teardown. Reason: `OcStopCh a=0` in 5 stops out of 5, so step 2's channel teardown has never run on the card.
 - [V] offline only. To check on the card: the bursty client of job nx gives one back off per 10 s at most; `OcForce`=8 with thresholds below the load temperature gives `OcStopCh` 1 (or 2 / 5), `TdrHung`/`TdrRebld`, what Windows does next, and submissions refused afterwards (`blocked`=1) until the resume.
 
 ## 2026-12-25 · Overclock watchdog: fixes after the first hardware run (build number stays 20.0.16.2605, host work only)

@@ -47,12 +47,9 @@ pub(crate) const FORCE_SENSOR_LOST: u32 = 1;
 pub(crate) const FORCE_FAULT: u32 = 2;
 /// Step 2 is carried out and then reported as failed, so that steps 3 to 5 follow.
 pub(crate) const FORCE_STEP2_FAILS: u32 = 4;
-/// TEST VALUE, not a mode of operation: step 1 is reported done without refusing anything,
-/// and the refusal begins when step 2 has run instead. Measured on the RTX 5090 (5 stops out
-/// of 5, builds 20.0.16.2606 and 2626): with the refusal first, no client channel owns work
-/// 100 ms later and step 2 has nothing to tear down (`OcStopCh a=0`), so its teardown never
-/// ran on hardware. With this value the channels still own work when step 2 looks.
-pub(crate) const FORCE_BLOCK_AFTER_STEP2: u32 = 8;
+/// Step 1 leaves submissions unblocked until step 2 begins so that step 2
+/// (`stop_channels`) finds live pending client work on hardware (#347).
+pub(crate) const FORCE_SKIP_STEP1_BLOCK: u32 = 8;
 
 static TEST_BACK_OFF_C: AtomicU32 = AtomicU32::new(0);
 static TEST_STOP_C: AtomicU32 = AtomicU32::new(0);
@@ -364,19 +361,17 @@ impl Runtime {
             Action::None => StepResult::Done,
             Action::RestoreDefaults => unsafe { restore(ctx) },
             Action::BlockSubmissions => {
-                if force & FORCE_BLOCK_AFTER_STEP2 == 0 {
+                if force & FORCE_SKIP_STEP1_BLOCK == 0 {
                     ctx.oc.blocked.store(1, Ordering::Release);
                 }
                 StepResult::Done
             }
             Action::PreemptChannels => {
+                // Ensure submissions are blocked before tearing down channels, including
+                // when step 1 deferred blocking under `FORCE_SKIP_STEP1_BLOCK` (even if
+                // `Trial\OcForce` changed between step 1 and step 2).
+                ctx.oc.blocked.store(1, Ordering::Release);
                 let stopped = unsafe { stop_channels(ctx) };
-                if stopped != StepResult::Pending {
-                    // Already set by step 1, except under `FORCE_BLOCK_AFTER_STEP2`: the
-                    // refusal that test delayed begins here, whatever step 2 achieved, so
-                    // that every later state has submissions refused as designed.
-                    ctx.oc.blocked.store(1, Ordering::Release);
-                }
                 if stopped == StepResult::Done && force & FORCE_STEP2_FAILS != 0 {
                     StepResult::Failed
                 } else {
@@ -386,8 +381,8 @@ impl Runtime {
             // NOT AVAILABLE, see the head of this file. The state machine goes on to the
             // next step, and from step 4 to step 5.
             Action::AdapterReset | Action::BusReset => {
-                // Reached with step 2 still pending at its bound, the delayed refusal
-                // of `FORCE_BLOCK_AFTER_STEP2` has not begun yet: it begins here.
+                // Submissions are refused since step 2 at the latest; kept here so that these
+                // states never depend on an earlier step having run.
                 ctx.oc.blocked.store(1, Ordering::Release);
                 StepResult::NotAvailable
             }
@@ -514,7 +509,7 @@ unsafe fn restore(ctx: &mut WddmAdapterContext) -> StepResult {
         let mut bar0 = MappedBar0::registers(&raw const ctx.bar0_map);
         let gsp: &mut GspRuntimeSession = &mut *(&raw const ctx.gsp_session).read();
         restore_defaults(|control| match control {
-            Control::Clocks => restore_clocks(),
+            Control::Clocks => gsp.restore_clocks_default(&mut bar0),
             Control::Voltage => restore_voltage(),
             Control::PowerLimit => gsp.restore_power_default(&mut bar0),
             Control::Fan => restore_fan(),
@@ -526,12 +521,6 @@ unsafe fn restore(ctx: &mut WddmAdapterContext) -> StepResult {
         .fold(0u64, |acc, (i, &r)| acc | u64::from(r as u8) << (8 * i));
     klog::record(b"OcRestore", packed, u64::from(result_code(result)), 0, 0);
     result
-}
-
-/// STUB. This driver cannot move a clock offset, so there is none to restore. The restore
-/// belongs here once design step 5 adds the clock controls.
-fn restore_clocks() -> Restored {
-    Restored::NothingToRestore
 }
 
 /// STUB. This driver cannot move a voltage, so there is none to restore (design step 5).
