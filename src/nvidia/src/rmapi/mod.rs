@@ -33,12 +33,16 @@ mod virtualization_tests;
 /// This is distinct from the DDI registration interface number.
 pub const WDDM_VERSION: u32 = 0x2600;
 
+pub mod brand_caps;
 pub mod controls;
 pub mod cpu;
 pub mod engines;
 pub mod escape_table;
 pub mod gpu_info;
+pub mod hdmi_frl;
 pub mod kernel_graphics;
+pub mod l2_layout;
+pub mod r620_translate;
 pub mod set_gate;
 pub mod stock_local;
 pub use controls::fill_gr_info_entries;
@@ -711,12 +715,14 @@ impl RmServer {
         if pid == 0 {
             return false;
         }
+        // The count on the kernel-issued device belongs to the process, not to
+        // any client it allocated, so it is given back whether or not one exists.
+        self.release_kernel_cuda(pid);
         let Some(client) = self
             .clients
             .iter()
             .find(|c| c.handle != 0 && c.owner == pid)
         else {
-            self.release_kernel_cuda(pid);
             return false;
         };
         let handle = client.handle;
@@ -1109,6 +1115,12 @@ impl RmServer {
     #[inline]
     pub const fn has_pending_cuda_limit_disables(&self) -> bool {
         self.cuda_limit_pending_disables.count() > 0
+    }
+
+    /// Returns the number of queued `0x0080_2004` firmware disable obligations.
+    #[inline]
+    pub const fn pending_cuda_limit_disable_count(&self) -> u32 {
+        self.cuda_limit_pending_disables.count()
     }
 
     /// Returns `true` when any live device or queued teardown owes a CUDA Force-P2 disable.
@@ -8394,6 +8406,39 @@ pub(crate) mod tests {
         assert!(!srv.has_pending_cuda_limit_disables());
         // The holder exits without the teardown call: one disable is owed.
         assert!(!srv.release_process_client(7));
+        assert!(srv.has_pending_cuda_limit_disables());
+        assert!(srv.kernel_cuda.iter().all(|s| !s.used));
+    }
+
+    #[test]
+    fn process_exit_gives_back_the_kernel_issued_cuda_limit_beside_an_own_client() {
+        let mut srv = RmServer::new();
+        let (client, device) = (0xff02_8010, 0xff02_0010);
+        // A CUDA process also allocates a root client of its own.
+        let own = srv
+            .with_caller(7, |s| s.alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT))
+            .unwrap();
+        assert_ne!(own, 0);
+        let plan = srv
+            .with_caller(7, |s| s.cuda_limit_plan(client, device, &[1]))
+            .unwrap();
+        let CudaLimitPlan::Forward {
+            object_index,
+            rollback,
+            was_confirmed_active,
+            ..
+        } = plan
+        else {
+            panic!("{plan:?}");
+        };
+        srv.cuda_limit_reconcile(
+            object_index,
+            rollback,
+            was_confirmed_active,
+            Ok(NvStatus::OK),
+        );
+        // Exit releases the client and the count on the kernel-issued device.
+        assert!(srv.release_process_client(7));
         assert!(srv.has_pending_cuda_limit_disables());
         assert!(srv.kernel_cuda.iter().all(|s| !s.used));
     }
