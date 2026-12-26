@@ -14,9 +14,11 @@
 //! leaf bit as stock does, reads the status words stock's routine reads
 //! first, and masks the vector, because the engine keeps its exception
 //! until it is serviced or reset and this driver does neither here. The
-//! completion thread logs the status (`GrExc`, `GrExcP`) and enables the
-//! vector again once the engine reports no exception (after the reset
-//! that Dxgkrnl's timeout asks for).
+//! completion thread logs the status (`GrExc` for an exception, `GrIntr`
+//! for another interrupt of the vector, `GrExcP`) and enables the vector
+//! again once the engine has nothing pending (after the reset that
+//! Dxgkrnl's timeout asks for). While the vector is held off the thread
+//! looks every 100 ms and reports an exception that appears meanwhile.
 //!
 //! Not as stock, and the boundary of this change: stock's service itself
 //! (96,982 register accesses in the traced round, see the module above) is
@@ -60,6 +62,20 @@ pub(crate) enum Start {
     Closed,
 }
 
+/// What the thread's look at a held-off vector found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rearm {
+    /// Not held, not live, or stopping: nothing read.
+    Idle,
+    /// The engine has nothing pending: the vector is enabled again.
+    Enabled,
+    /// Still pending (the word), or not readable: stays held off.
+    Held(u32),
+    /// An exception appeared while the vector was held off for another
+    /// interrupt: reported once per hold.
+    Exception(Status),
+}
+
 /// One adapter's state. Zero-valid in the cleared adapter allocation.
 pub(crate) struct State {
     /// The route is moved and the vector enabled. Changes under the
@@ -67,6 +83,10 @@ pub(crate) struct State {
     live: AtomicBool,
     /// No start from here on (device stop).
     closed: AtomicBool,
+    /// The completion thread has asked for the start in this device start.
+    armed: AtomicBool,
+    /// The exception of the current hold has been reported.
+    told: AtomicBool,
     /// The route word before the move, to put back at the stop.
     before: AtomicU32,
     /// Leaf in bits 8..15, bit in bits 0..7.
@@ -87,6 +107,8 @@ impl State {
         Self {
             live: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            told: AtomicBool::new(false),
             before: AtomicU32::new(0),
             vector: AtomicU32::new(0),
             held: AtomicBool::new(false),
@@ -103,15 +125,25 @@ impl State {
         self.fired.store(false, Ordering::Relaxed);
         self.taken.store(0, Ordering::Relaxed);
         self.reported.store(0, Ordering::Relaxed);
+        self.told.store(false, Ordering::Relaxed);
+        self.armed.store(false, Ordering::SeqCst);
         self.closed.store(false, Ordering::SeqCst);
     }
 
-    /// Device stop: no start from here on. Returns whether there is a
-    /// route to put back, in which case the caller runs `mask` under the
-    /// interrupt lock.
+    /// The completion thread is about to ask for the start. Published
+    /// before `enable` reads `closed`, as `close` publishes `closed` before
+    /// the stop reads this: one of the two sees the other, so either the
+    /// stop masks after the enable or the enable is refused.
+    pub(crate) fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Device stop: no start from here on. Returns whether a start may
+    /// have been made, in which case the caller runs `mask` under the
+    /// interrupt lock, also for a thread that could not be joined.
     pub(crate) fn close(&self) -> bool {
         self.closed.store(true, Ordering::SeqCst);
-        self.live()
+        self.armed.load(Ordering::SeqCst)
     }
 
     pub(crate) fn live(&self) -> bool {
@@ -185,6 +217,7 @@ impl State {
             bar.write32(gr::ROUTE, self.before.load(Ordering::Relaxed));
             self.held.store(false, Ordering::Release);
         }
+        self.armed.store(false, Ordering::SeqCst);
     }
 
     /// The interrupt routine's part. DIRQL: registers and atomics only.
@@ -209,6 +242,12 @@ impl State {
             self.status[1].store(bar.read32(gr::EXCEPTION), Ordering::Relaxed);
             self.status[2].store(bar.read32(gr::GPC_PENDING), Ordering::Relaxed);
             self.status[3].store(bar.read32(gr::CURRENT), Ordering::Relaxed);
+            let exception = Status {
+                intr: self.status[0].load(Ordering::Relaxed),
+                ..Status::default()
+            }
+            .exception_pending();
+            self.told.store(exception, Ordering::Release);
             self.held.store(true, Ordering::Release);
             self.taken.fetch_add(1, Ordering::AcqRel);
             self.fired.store(true, Ordering::Release);
@@ -243,27 +282,40 @@ impl State {
         ))
     }
 
-    /// Enables the vector again once the engine reports no exception.
-    /// Under the interrupt lock. Returns whether it was enabled.
-    pub(crate) fn rearm(&self, bar: &mut impl MmioAccess) -> bool {
+    /// The thread's look at a held-off vector. Under the interrupt lock.
+    /// The vector is enabled again only when the engine has nothing
+    /// pending at all: it also carries interrupts that are no exception
+    /// (`400100h` = `10h` in the trace), which stock clears in its service
+    /// and this driver does not, and one of those left pending would be
+    /// taken again at once. A word that cannot be read keeps it held.
+    pub(crate) fn rearm(&self, bar: &mut impl MmioAccess) -> Rearm {
         if !self.live() || !self.held() || self.closed.load(Ordering::SeqCst) {
-            return false;
+            return Rearm::Idle;
         }
-        let status = Status {
-            intr: bar.read32(gr::INTR),
-            ..Status::default()
-        };
-        if status.exception_pending() || status.intr == u32::MAX {
-            return false;
+        let intr = bar.read32(gr::INTR);
+        if intr == u32::MAX || intr >> 16 == 0xbadf {
+            return Rearm::Held(intr);
+        }
+        if intr != 0 {
+            let status = Status {
+                intr,
+                exception: bar.read32(gr::EXCEPTION),
+                gpc_pending: bar.read32(gr::GPC_PENDING),
+                current: bar.read32(gr::CURRENT),
+            };
+            if status.exception_pending() && !self.told.swap(true, Ordering::AcqRel) {
+                return Rearm::Exception(status);
+            }
+            return Rearm::Held(intr);
         }
         let v = self.where_();
-        // What the engine raised while it was held off belongs to the
-        // exception already reported.
+        // What was raised while it was held off is accounted for.
         bar.write32(LEAF + 4 * v.leaf, v.mask());
+        self.told.store(false, Ordering::Release);
         self.held.store(false, Ordering::Release);
         bar.write32(LEAF_EN_SET + 4 * v.leaf, v.mask());
         bar.write32(TOP_EN_SET, v.subtree());
-        true
+        Rearm::Enabled
     }
 }
 

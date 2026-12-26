@@ -66,7 +66,8 @@ impl MmioAccess for Card {
                 // Write 1 to clear; the engine raises it again while its
                 // exception stands.
                 let raised = u32::from(self.word(gr::INTR) & gr::INTR_EXCEPTION != 0);
-                self.words.insert(LEAF6, (self.word(LEAF6) & !value) | raised);
+                self.words
+                    .insert(LEAF6, (self.word(LEAF6) & !value) | raised);
             }
             o => panic!("write to {o:#x}"),
         }
@@ -177,18 +178,21 @@ fn the_vector_comes_back_only_after_the_engine_is_clear() {
     state.enable(&mut card);
     card.fault();
     state.service(&mut card);
-    assert!(!state.rearm(&mut card));
+    // Taken by the interrupt routine: not reported a second time.
+    assert_eq!(state.rearm(&mut card), Rearm::Held(0x0020_0000));
     assert_eq!(card.word(EN6), 0);
-    // A device that is gone reads all ones: stay held.
-    card.words.insert(gr::INTR, u32::MAX);
-    assert!(!state.rearm(&mut card));
+    // A device that is gone, or a register that cannot be read: stay held.
+    for word in [u32::MAX, 0xbadf_1100] {
+        card.words.insert(gr::INTR, word);
+        assert_eq!(state.rearm(&mut card), Rearm::Held(word));
+    }
     // The reset cleared the engine.
     card.words.insert(gr::INTR, 0);
-    assert!(state.rearm(&mut card));
+    assert_eq!(state.rearm(&mut card), Rearm::Enabled);
     assert!(!state.held());
     assert_eq!(card.word(EN6), 1);
     assert_eq!(card.word(LEAF6), 0);
-    assert!(!state.rearm(&mut card));
+    assert_eq!(state.rearm(&mut card), Rearm::Idle);
     // The next fault is taken again.
     card.fault();
     assert!(state.service(&mut card));
@@ -216,6 +220,7 @@ fn another_subtree_or_another_leaf_bit_is_not_ours() {
 fn stop_puts_the_route_back_and_refuses_a_later_start() {
     let mut card = Card::nvdriver();
     let state = State::new();
+    state.arm();
     state.enable(&mut card);
     card.fault();
     state.service(&mut card);
@@ -228,7 +233,7 @@ fn stop_puts_the_route_back_and_refuses_a_later_start() {
     assert!(!state.held());
     assert_eq!(state.enable(&mut card), Start::Closed);
     assert!(!state.service(&mut card));
-    assert!(!state.rearm(&mut card));
+    assert_eq!(state.rearm(&mut card), Rearm::Idle);
     // The next device start opens it again.
     state.open();
     assert!(matches!(state.enable(&mut card), Start::Routed { .. }));
@@ -260,6 +265,68 @@ fn off_by_default() {
     let state = State::new();
     assert!(!state.service(&mut card));
     state.mask(&mut card);
-    assert!(!state.rearm(&mut card));
+    assert_eq!(state.rearm(&mut card), Rearm::Idle);
     assert!(card.writes.is_empty());
+}
+
+/// The vector also carries interrupts that are no exception (`10h` in
+/// the trace). This driver does not clear them: the vector stays held
+/// off, is not taken again every 100 ms, and an exception that appears
+/// meanwhile is reported once by the thread's look.
+#[test]
+fn another_interrupt_holds_the_vector_and_a_later_exception_is_still_reported() {
+    let mut card = Card::nvdriver();
+    let state = State::new();
+    state.enable(&mut card);
+    card.words.insert(gr::INTR, 0x10);
+    card.words.insert(LEAF6, 1);
+    card.words.insert(TOP, 1 << 3);
+    assert!(state.service(&mut card));
+    let (_, status) = state.take().expect("taken");
+    assert!(!status.exception_pending());
+    for _ in 0..3 {
+        assert_eq!(state.rearm(&mut card), Rearm::Held(0x10));
+        assert!(!state.service(&mut card));
+    }
+    assert_eq!(card.word(EN6), 0);
+    // The fault arrives while the vector is held off.
+    card.fault();
+    card.words.insert(gr::INTR, 0x0020_0010);
+    let Rearm::Exception(status) = state.rearm(&mut card) else {
+        panic!("the exception is reported");
+    };
+    assert_eq!(status.instance(), Some(0x7_efba_d000));
+    assert_eq!(state.rearm(&mut card), Rearm::Held(0x0020_0010));
+    assert_eq!(state.take(), None);
+    // Cleared by the reset: enabled, and the next exception is taken by
+    // the interrupt routine again.
+    card.words.insert(gr::INTR, 0);
+    assert_eq!(state.rearm(&mut card), Rearm::Enabled);
+    card.fault();
+    assert!(state.service(&mut card));
+    assert_eq!(state.rearm(&mut card), Rearm::Held(0x0020_0000));
+}
+
+/// A thread that passed the stop's check and enables afterwards: the stop
+/// sees it armed and masks; an enable that comes after the mask is refused.
+#[test]
+fn a_stop_masks_for_a_thread_that_armed_but_had_not_enabled_yet() {
+    let mut card = Card::nvdriver();
+    let state = State::new();
+    assert!(!state.close());
+    state.open();
+    state.arm();
+    // The stop runs before the thread's enable.
+    assert!(state.close());
+    state.mask(&mut card);
+    assert_eq!(state.enable(&mut card), Start::Closed);
+    assert!(card.writes.is_empty());
+    // The other order: enabled, then the stop.
+    state.open();
+    state.arm();
+    assert!(matches!(state.enable(&mut card), Start::Routed { .. }));
+    assert!(state.close());
+    state.mask(&mut card);
+    assert_eq!(card.word(gr::ROUTE), 0x4000_00c0);
+    assert_eq!(card.word(EN6), 0);
 }

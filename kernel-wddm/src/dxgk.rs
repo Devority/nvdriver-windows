@@ -5230,9 +5230,9 @@ struct IntrSync {
     gr: *const gr_exc::State,
     bar: crate::pci::RawBar0,
     op: IntrSwitch,
-    /// What `GrEnable` found; whether `GrRearm` enabled.
+    /// What `GrEnable` and `GrRearm` found.
     gr_start: Option<gr_exc::Start>,
-    gr_rearmed: bool,
+    gr_rearm: gr_exc::Rearm,
 }
 
 /// DIRQL, under the interrupt lock (or PASSIVE_LEVEL when there is no
@@ -5252,7 +5252,7 @@ unsafe extern "system" fn sync_intr_switch(context: Pvoid) -> u8 {
         IntrSwitch::Rearm => state.rearm(&mut s.bar),
         IntrSwitch::Mask => state.mask(&mut s.bar),
         IntrSwitch::GrEnable => s.gr_start = Some(unsafe { &*s.gr }.enable(&mut s.bar)),
-        IntrSwitch::GrRearm => s.gr_rearmed = unsafe { &*s.gr }.rearm(&mut s.bar),
+        IntrSwitch::GrRearm => s.gr_rearm = unsafe { &*s.gr }.rearm(&mut s.bar),
         IntrSwitch::GrMask => unsafe { &*s.gr }.mask(&mut s.bar),
     }
     1
@@ -5274,7 +5274,7 @@ unsafe fn intr_switch(ptr: *mut WddmAdapterContext, op: IntrSwitch) {
 unsafe fn intr_switch_report(
     ptr: *mut WddmAdapterContext,
     op: IntrSwitch,
-) -> (Option<gr_exc::Start>, bool) {
+) -> (Option<gr_exc::Start>, gr_exc::Rearm) {
     let mut packet = unsafe {
         IntrSync {
             state: &raw const (*ptr).gsp_lock.intr,
@@ -5282,7 +5282,7 @@ unsafe fn intr_switch_report(
             bar: crate::pci::RawBar0::of(&raw const (*ptr).bar0_map),
             op,
             gr_start: None,
-            gr_rearmed: false,
+            gr_rearm: gr_exc::Rearm::Idle,
         }
     };
     let (sync, handle) = unsafe {
@@ -5305,7 +5305,7 @@ unsafe fn intr_switch_report(
         }
         unsafe { sync_intr_switch(context) };
     }
-    (packet.gr_start, packet.gr_rearmed)
+    (packet.gr_start, packet.gr_rearm)
 }
 
 /// The completion thread's part of the graphics stall vector (issue #277):
@@ -5318,6 +5318,7 @@ unsafe fn gr_exception_pass(ptr: *mut WddmAdapterContext, tried: &mut bool, held
     let gr = unsafe { &(*ptr).gsp_lock.gr_exc };
     if !*tried {
         *tried = true;
+        gr.arm();
         let (start, _) = unsafe { intr_switch_report(ptr, IntrSwitch::GrEnable) };
         let (kind, before, after) = match start {
             Some(gr_exc::Start::Routed { before, after }) => (1u64, before, after),
@@ -5328,38 +5329,62 @@ unsafe fn gr_exception_pass(ptr: *mut WddmAdapterContext, tried: &mut bool, held
         klog::record(b"GrExcRt", kind, u64::from(before), u64::from(after), 0);
     }
     if let Some((n, status)) = gr.take() {
-        // At most 16 reports per device start; the count goes on.
-        if n <= 16 {
-            klog::record(
-                b"GrExc",
-                u64::from(status.intr),
-                u64::from(status.exception),
-                u64::from(status.gpc_pending),
-                u64::from(status.current),
-            );
-            // The other first reads of stock's routine, for comparison
-            // with the trace. Reads only.
-            let bar = unsafe { crate::pci::RawBar0::of(&raw const (*ptr).bar0_map) };
-            use nv_win_core::gpu::MmioAccess as _;
-            klog::record(
-                b"GrExcP",
-                u64::from(bar.read32(0x0040_0704)),
-                u64::from(bar.read32(0x0040_0708)),
-                u64::from(bar.read32(0x0040_070c)),
-                u64::from(n),
-            );
-        }
+        unsafe { gr_exception_report(ptr, n, status) };
     }
     if gr.held() {
         let now = unsafe { KeQueryUnbiasedInterruptTime() };
-        // Every 100 ms while the engine keeps its exception.
+        // Every 100 ms while the engine has something pending.
         if now.saturating_sub(*held_since) >= 1_000_000 {
             *held_since = now;
-            if unsafe { intr_switch_report(ptr, IntrSwitch::GrRearm) }.1 {
-                klog::record(b"GrExcOn", 0, 0, 0, 0);
+            match unsafe { intr_switch_report(ptr, IntrSwitch::GrRearm) }.1 {
+                gr_exc::Rearm::Enabled => klog::record(b"GrExcOn", 0, 0, 0, 0),
+                // Appeared while the vector was held off: number 0.
+                gr_exc::Rearm::Exception(status) => unsafe { gr_exception_report(ptr, 0, status) },
+                gr_exc::Rearm::Held(_) | gr_exc::Rearm::Idle => {}
             }
         }
     }
+}
+
+/// One record pair for an interrupt of the graphics stall vector: `GrExc`
+/// for an exception, `GrIntr` for anything else, then stock's other first
+/// reads for comparison with the trace. `n`: its number since the start,
+/// 0 when the thread found it. At most 16 pairs of each kind per start.
+#[inline(never)]
+unsafe fn gr_exception_report(
+    ptr: *mut WddmAdapterContext,
+    n: u32,
+    status: nv_win_core::gpu::gr_exception::Status,
+) {
+    static EXCEPTIONS: AtomicU32 = AtomicU32::new(0);
+    static OTHERS: AtomicU32 = AtomicU32::new(0);
+    let exception = status.exception_pending();
+    let seen = if exception { &EXCEPTIONS } else { &OTHERS };
+    if n == 1 {
+        // A new device start.
+        EXCEPTIONS.store(0, Ordering::Relaxed);
+        OTHERS.store(0, Ordering::Relaxed);
+    }
+    if seen.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    klog::record(
+        if exception { b"GrExc" } else { b"GrIntr" },
+        u64::from(status.intr),
+        u64::from(status.exception),
+        u64::from(status.gpc_pending),
+        u64::from(status.current),
+    );
+    // Reads only.
+    let bar = unsafe { crate::pci::RawBar0::of(&raw const (*ptr).bar0_map) };
+    use nv_win_core::gpu::MmioAccess as _;
+    klog::record(
+        b"GrExcP",
+        u64::from(bar.read32(0x0040_0704)),
+        u64::from(bar.read32(0x0040_0708)),
+        u64::from(bar.read32(0x0040_070c)),
+        u64::from(n),
+    );
 }
 
 /// Dedicated PASSIVE_LEVEL kernel thread that polls asynchronous GPU channel semaphores
