@@ -9,8 +9,10 @@ h = k.CreateFileW(r'\\.\NvAdminDevice', 0xC0000000, 3, None, 3, 0, None)
 if h in (None, ctypes.c_void_p(-1).value): sys.exit('open error %d' % ctypes.get_last_error())
 NAMES = ('version mode flags start route_before route_after interrupts methods methods_other exceptions unknown empty '
          'holds rearms bursts last_intr last_exception last_method last_data last_unknown '
-         'fatal fatal_fn0 fatal_fn1 fatal_fn2 fatal_seq timeouts').split()
-HEX = {'flags', 'route_before', 'route_after', 'last_intr', 'last_exception', 'last_method', 'last_data', 'last_unknown', 'fatal_fn0', 'fatal_fn1', 'fatal_fn2'}
+         'fatal fatal_fn0 fatal_fn1 fatal_fn2 fatal_seq timeouts '
+         'scans scan_us scan_gpcs_tpcs scan_sms_err scan_first scan_error scan_error2 scan_pc '
+         + ' '.join('other%d_method other%d_data' % (i, i) for i in range(8))).split()
+HEX = {'scan_gpcs_tpcs', 'scan_sms_err', 'scan_first', 'scan_error', 'scan_error2', 'scan_pc', *('other%d_%s' % (i, s) for i in range(8) for s in ('method', 'data')), 'flags', 'route_before', 'route_after', 'last_intr', 'last_exception', 'last_method', 'last_data', 'last_unknown', 'fatal_fn0', 'fatal_fn1', 'fatal_fn2'}
 START = ('not tried', 'routed', 'refused', 'no route', 'stopping')
 FATAL = ('no', 'firmware event', 'three requests unanswered')
 N = len(NAMES)

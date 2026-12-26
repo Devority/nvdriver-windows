@@ -4,6 +4,16 @@ Running engineering log for `nvdriver-windows` (latest status at the top). Updat
 
 ---
 
+## 2026-12-26 · Graphics exception: stock's service in four traces, unit scan behind `Trial\GrException` bit 1 (issue #277, trial build 20.0.16.2639, host work only)
+
+Branch `fix/gr-exception-service`. Follows the two entries below.
+
+- MEASURED on the card (build 20.0.16.2637, value 1): session healthy (methods 59, other methods 5, fatal no, d3d12 16/16, cuda 6/6); one `nowait` round: `GrExc` 453 ms before `GspMmuQ`, vector held, `HwHung`, `GrExcOn` +4287 ms, `RstEngine` +4467 ms.
+- Four stock exception services aligned (`perf/traces/2026-12-26-stock-nowait-gr-exception/README.md`, "The exception service in four traces"): the same sequence in all four and the same value in every engine write. It handles all 170 SMs (enable bit out, stop request, poll that runs into a half-second limit), clears `400100h`, captures state (85 times stop context switching, 512 reads, start), and sets the engine up again as after a reset.
+- Not implemented, and why: four things the traces do not explain (every fifth SM's control word written back; what ends the poll; `8F7560h`/`8F7564h`; whether a reset precedes the set-up). A part of the sequence leaves SMs stopped and the TPC enables changed, so no write of it is made.
+- Change: value 3 (bits 0 and 1) makes the completion thread walk the units at an exception as stock does, reads only (`gr_exception::scan`), klog `GrExcU`, and the report (now 50 words, version 2) carries scans, duration, GPCs/TPCs/SMs, the first SM in error and its words, and the first 8 other methods with their data. Value 1 is unchanged. The hang detector and the quarantine path are untouched.
+- [V] offline only. On the card with value 3: one `nowait` round, then `gr_state.py`: expect `scans=1`, `scan_gpcs_tpcs=000b0055`, `scan_sms_err=00aa00aa`, `scan_error=08xx0017` (stock's values); other values say this driver's fault state differs from stock's before any service is attempted.
+
 ## 2026-12-26 · Graphics stall vector: stock's method service, and counters that outlive the log (issue #277, trial build 20.0.16.2637, host work only)
 
 Branch `fix/gr-exception-service`, merged with main `dab2982`. Follows the entry below.

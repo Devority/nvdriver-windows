@@ -5377,7 +5377,25 @@ unsafe fn gr_exception_report(
     } else {
         gr_exc::Log::Other
     };
-    if !unsafe { &(*ptr).gsp_lock.gr_exc }.may_log(kind) {
+    let gr = unsafe { &(*ptr).gsp_lock.gr_exc };
+    if exception && gr_exc::scans() {
+        // Reads only; the vector is held off and the engine stands.
+        let bar = unsafe { crate::pci::RawBar0::of(&raw const (*ptr).bar0_map) };
+        let from = unsafe { KeQueryUnbiasedInterruptTime() };
+        let scan = nv_win_core::gpu::gr_exception::scan(&bar);
+        let us = unsafe { KeQueryUnbiasedInterruptTime() }.saturating_sub(from) / 10;
+        gr.note_scan(&scan, u32::try_from(us).unwrap_or(u32::MAX));
+        if gr.may_log(gr_exc::Log::Scan) {
+            klog::record(
+                b"GrExcU",
+                u64::from(scan.gpcs) << 32 | u64::from(scan.tpcs),
+                u64::from(scan.sms) << 32 | u64::from(scan.sms_in_error),
+                u64::from(scan.first.unit) | u64::from(scan.unreadable) << 31,
+                u64::from(scan.first.error) << 32 | u64::from(scan.first.pc[0]),
+            );
+        }
+    }
+    if !gr.may_log(kind) {
         return;
     }
     klog::record(

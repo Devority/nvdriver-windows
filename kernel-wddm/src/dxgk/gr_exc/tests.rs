@@ -476,8 +476,8 @@ fn the_report_carries_the_fatal_cause_and_starts_again_with_the_device() {
     state.service(&mut card);
     let words = report(&state, [2, 0x4b, 0x68, 0x4c, 0x1234, 3]);
     assert_eq!(words[2], 0b1001);
-    assert_eq!(&words[20..], [2, 0x4b, 0x68, 0x4c, 0x1234, 3]);
-    assert_eq!(words.len(), 26);
+    assert_eq!(&words[20..26], [2, 0x4b, 0x68, 0x4c, 0x1234, 3]);
+    assert_eq!(words.len(), 50);
     // The stop keeps what the start found.
     assert!(state.close());
     state.mask(&mut card);
@@ -527,4 +527,81 @@ fn the_record_limit_is_per_adapter_kind_and_start() {
     assert!(b.may_log(Log::Exception));
     a.open();
     assert!(a.may_log(Log::Exception));
+}
+
+/// The first eight methods that are not the traced one are kept with
+/// their data; later ones are counted only.
+#[test]
+fn the_first_eight_other_methods_are_kept() {
+    let mut card = Card::nvdriver();
+    let state = State::new();
+    state.enable(&mut card);
+    for n in 0..10 {
+        state.window();
+        card.method(0x2000 + 4 * n, 0x100 + n);
+        assert!(state.service(&mut card));
+        card.method(0x10b0, 1);
+        assert!(state.service(&mut card));
+    }
+    let words = report(&state, [0; 6]);
+    assert_eq!((words[7], words[8]), (10, 10));
+    for n in 0..8 {
+        let at = 34 + 2 * n as usize;
+        assert_eq!(&words[at..at + 2], [0x2000 + 4 * n, 0x100 + n]);
+    }
+    state.open();
+    assert_eq!(report(&state, [0; 6])[34..], [0; 16]);
+}
+
+/// A unit scan in the report.
+#[test]
+fn a_scan_is_counted_with_its_duration_and_first_unit() {
+    let state = State::new();
+    let scan = gr::Scan {
+        gpc_pending: 0x7ff,
+        gpcs: 11,
+        tpcs: 85,
+        sms: 170,
+        sms_in_error: 170,
+        first: gr::Sm {
+            unit: 2 << 16 | 3 << 8 | 1,
+            control: 0x1c01,
+            error: 0x0801_0017,
+            error2: 4,
+            pc: [0x9f340, 0x100],
+        },
+        unreadable: false,
+    };
+    state.note_scan(&scan, 1234);
+    let words = report(&state, [0; 6]);
+    assert_eq!(
+        &words[26..34],
+        [
+            1,
+            1234,
+            11 << 16 | 85,
+            170 << 16 | 170,
+            0x2_0301,
+            0x0801_0017,
+            4,
+            0x9f340
+        ]
+    );
+    state.note_scan(
+        &gr::Scan {
+            unreadable: true,
+            ..gr::Scan::default()
+        },
+        7,
+    );
+    let words = report(&state, [0; 6]);
+    assert_eq!((words[26], words[27], words[30]), (2, 7, 1 << 31));
+}
+
+#[test]
+fn the_scan_needs_both_bits() {
+    for (mode, want) in [(0, false), (1, false), (2, false), (3, true), (7, true)] {
+        assert_eq!(mode & 3 == 3, want);
+    }
+    assert!(!scans());
 }

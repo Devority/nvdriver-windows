@@ -53,11 +53,18 @@ const TOP_EN_SET: u32 = 0x00b8_1608;
 const TOP_EN_CLEAR: u32 = 0x00b8_1610;
 
 /// `Trial\GrException` at device start. Bit 0: route the vector to the
-/// host and report exceptions. Other bits: reserved, ignored.
+/// host, service methods and report exceptions. Bit 1 (with bit 0): at an
+/// exception the thread also walks the units as stock's service does,
+/// reads only (`gr_exception::scan`); stock's writes of that service are
+/// not made (see there). Other bits: reserved, ignored.
 pub(crate) static MODE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn on() -> bool {
     MODE.load(Ordering::Relaxed) & 1 != 0
+}
+
+pub(crate) fn scans() -> bool {
+    MODE.load(Ordering::Relaxed) & 3 == 3
 }
 
 /// What the start found.
@@ -82,6 +89,7 @@ pub(crate) enum Log {
     Exception,
     Other,
     Method,
+    Scan,
 }
 
 /// Interrupts of the vector the interrupt routine answers in 100 ms (the
@@ -91,9 +99,11 @@ pub(crate) const BURST: u32 = 64;
 
 /// Words of the state report (`IOCTL_NV_ADMIN_GR_STATE`), all `u32`,
 /// little endian, in this order.
-pub(crate) const STATE_WORDS: usize = 26;
-/// Word 0.
-pub(crate) const STATE_VERSION: u32 = 1;
+pub(crate) const STATE_WORDS: usize = 50;
+/// Word 0. 2: words 26..49 added.
+pub(crate) const STATE_VERSION: u32 = 2;
+/// Methods other than the traced one whose address and data are kept.
+pub(crate) const OTHERS_KEPT: usize = 8;
 
 // Word indices of the report that this module keeps (`State::words`).
 /// 0 not tried, 1 routed, 2 refused, 3 no route, 4 device stopping.
@@ -152,7 +162,12 @@ pub(crate) struct State {
     /// The exception of the current hold has been reported.
     told: AtomicBool,
     /// Records written since the device start, by `Log`.
-    logged: [AtomicU32; 3],
+    logged: [AtomicU32; 4],
+    /// Words 26..33 of the report: the unit scans.
+    scan: [AtomicU32; 8],
+    /// Words 34..49: address and data of the first `OTHERS_KEPT` methods
+    /// that were not the traced one.
+    others: [AtomicU32; OTHERS_KEPT * 2],
     /// The counters of the report.
     words: [AtomicU32; KEPT],
     /// Interrupts answered in the current window.
@@ -181,7 +196,9 @@ impl State {
             closed: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             told: AtomicBool::new(false),
-            logged: [const { AtomicU32::new(0) }; 3],
+            logged: [const { AtomicU32::new(0) }; 4],
+            scan: [const { AtomicU32::new(0) }; 8],
+            others: [const { AtomicU32::new(0) }; OTHERS_KEPT * 2],
             words: [const { AtomicU32::new(0) }; KEPT],
             burst: AtomicU32::new(0),
             methods_logged: AtomicU32::new(0),
@@ -202,7 +219,13 @@ impl State {
         self.taken.store(0, Ordering::Relaxed);
         self.reported.store(0, Ordering::Relaxed);
         self.told.store(false, Ordering::Relaxed);
-        for n in self.logged.iter().chain(&self.words) {
+        for n in self
+            .logged
+            .iter()
+            .chain(&self.words)
+            .chain(&self.scan)
+            .chain(&self.others)
+        {
             n.store(0, Ordering::Relaxed);
         }
         self.burst.store(0, Ordering::Relaxed);
@@ -255,6 +278,13 @@ impl State {
     /// | 21..23 | the event's function, or the three functions, newest first |
     /// | 24 | sequence number of that event or of the third request |
     /// | 25 | waits that expired since the firmware started |
+    /// | 26 | unit scans run (`Trial\GrException` bit 1) |
+    /// | 27 | duration of the last, microseconds |
+    /// | 28 | its GPCs in bits 16.., TPCs with an exception in bits 0..15 |
+    /// | 29 | its SMs read in bits 16.., SMs with an error code in bits 0..15 |
+    /// | 30 | its first SM in error: GPC bits 16.., TPC bits 8..15, SM bits 0..7; bit 31: a word could not be read |
+    /// | 31..33 | that SM's error word (`+30h`), second error word (`+34h`) and `+38h` |
+    /// | 34..49 | `400704h`, `400708h` of the first 8 methods that were not the traced one |
     pub(crate) fn report(&self, out: &mut [u8], fatal: [u32; 6]) -> Option<usize> {
         let out = out.get_mut(..STATE_WORDS * 4)?;
         let flags = u32::from(self.live())
@@ -265,11 +295,30 @@ impl State {
         let words = head
             .into_iter()
             .chain(self.words.iter().map(|w| w.load(Ordering::Relaxed)))
-            .chain(fatal);
+            .chain(fatal)
+            .chain(self.scan.iter().map(|w| w.load(Ordering::Relaxed)))
+            .chain(self.others.iter().map(|w| w.load(Ordering::Relaxed)));
         for (slot, word) in out.chunks_exact_mut(4).zip(words) {
             slot.copy_from_slice(&word.to_le_bytes());
         }
         Some(STATE_WORDS * 4)
+    }
+
+    /// The thread ran a unit scan that took `us` microseconds.
+    pub(crate) fn note_scan(&self, scan: &gr::Scan, us: u32) {
+        let words = [
+            us,
+            scan.gpcs << 16 | scan.tpcs & 0xffff,
+            scan.sms << 16 | scan.sms_in_error & 0xffff,
+            scan.first.unit | u32::from(scan.unreadable) << 31,
+            scan.first.error,
+            scan.first.error2,
+            scan.first.pc[0],
+        ];
+        for (slot, word) in self.scan[1..].iter().zip(words) {
+            slot.store(word, Ordering::Relaxed);
+        }
+        self.scan[0].fetch_add(1, Ordering::Release);
     }
 
     /// The thread opens a new window of `BURST` interrupts.
@@ -299,7 +348,15 @@ impl State {
             gr::Serviced::Method(m) => {
                 self.set(W_LAST_METHOD, m.addr);
                 self.set(W_LAST_DATA, m.data);
-                self.count(if m.traced { W_METHODS } else { W_METHODS_OTHER });
+                if m.traced {
+                    self.count(W_METHODS);
+                } else {
+                    let n = self.words[W_METHODS_OTHER].fetch_add(1, Ordering::Relaxed) as usize;
+                    if n < OTHERS_KEPT {
+                        self.others[2 * n].store(m.addr, Ordering::Relaxed);
+                        self.others[2 * n + 1].store(m.data, Ordering::Relaxed);
+                    }
+                }
                 m.after
             }
             gr::Serviced::Not(word) => word,

@@ -281,10 +281,153 @@ pub fn service_method(bar: &mut impl super::MmioAccess, gpcs: u32) -> Serviced {
     })
 }
 
+/// Per-GPC word of the units with an exception: bit 16 + t for TPC t
+/// (`7F0000h` for the three GPCs of 7 TPCs, `FF0000h` for the eight of 8,
+/// in all four traced exceptions). GPC g at `500000h + g * 10000h`.
+pub const GPC_UNITS: u32 = 0x2c90;
+/// TPC t of a GPC at `5000h + t * 1000h` in the GPC's range.
+pub const TPC_FIRST: u32 = 0x5000;
+pub const TPC_STRIDE: u32 = 0x1000;
+/// The TPC's exception word (2 in every traced unit) and its enable (stock
+/// reads `13h` and writes `11h` before it handles the unit's SMs).
+pub const TPC_EXCEPTION: u32 = 0x508;
+/// Per SM, at `700h` for SM 0 and `780h` for SM 1 of the TPC, in the order
+/// stock reads them for one SM: control (`1C01h`; stock writes it back
+/// with bit 31 set), the SM's error word (`08xx0017h`), its second error
+/// word (4), four words read after them, the two words read before the
+/// control write, and the word stock polls after it (1).
+pub const SM_WORDS: [u32; 15] = [
+    0x04, 0x30, 0x34, 0x28, 0x2c, 0x6c, 0x38, 0x3c, 0x24, 0x20, 0x54, 0x50, 0x08, 0x0c, 0x00,
+];
+pub const SM_STRIDE: u32 = 0x80;
+
+/// One SM as the scan read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Sm {
+    /// GPC in bits 16.., TPC in bits 8..15, SM in bits 0..7.
+    pub unit: u32,
+    /// `+04h`, `+30h`, `+34h`, `+38h` and `+3Ch` of the SM.
+    pub control: u32,
+    pub error: u32,
+    pub error2: u32,
+    pub pc: [u32; 2],
+}
+
+/// What stock's exception service would find: the units it walks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Scan {
+    /// `400118h` as read.
+    pub gpc_pending: u32,
+    /// GPCs walked, TPCs with their exception word not 0, SMs read, and
+    /// SMs whose error word has a code (low 16 bits).
+    pub gpcs: u32,
+    pub tpcs: u32,
+    pub sms: u32,
+    pub sms_in_error: u32,
+    /// The first SM in error, in stock's order.
+    pub first: Sm,
+    /// The scan met a word that cannot be read and stopped.
+    pub unreadable: bool,
+}
+
+const fn unreadable(word: u32) -> bool {
+    word == u32::MAX || word >> 16 == 0xbadf
+}
+
+/// The reads of the first part of stock's exception service, without its
+/// writes: which GPCs (`400118h`), which TPCs of each (`GPC_UNITS`), each
+/// TPC's exception word and the words of its two SMs, in stock's order
+/// (the fixtures `units.N.txt` of the four traces hold stock's; the tests
+/// replay them). Reads only: it changes nothing in the engine and can run
+/// with the vector held off.
+///
+/// Stock's writes in this part are not made, because what decides two of
+/// them is not known (trace README, "open"): per TPC the selects at
+/// `+2C4h` and the enable `+50Ch` <- `11h`; per SM the control word with
+/// bit 31 set, a poll of `+00h`/`+30h`/`+34h`, and for every fifth SM the
+/// control word written back without bit 31.
+pub fn scan(bar: &impl super::MmioAccess) -> Scan {
+    let mut s = Scan {
+        gpc_pending: bar.read32(GPC_PENDING),
+        ..Scan::default()
+    };
+    if unreadable(s.gpc_pending) {
+        s.unreadable = true;
+        return s;
+    }
+    let mut gpc = 0;
+    while gpc < 32 {
+        if s.gpc_pending >> gpc & 1 != 0 {
+            s.gpcs += 1;
+            let base = 0x0050_0000 + gpc * 0x1_0000;
+            let units = bar.read32(base + GPC_UNITS);
+            if unreadable(units) {
+                s.unreadable = true;
+                return s;
+            }
+            let mut tpc = 0;
+            while tpc < 8 {
+                if units >> (16 + tpc) & 1 != 0 {
+                    scan_tpc(bar, &mut s, gpc, tpc, base + TPC_FIRST + tpc * TPC_STRIDE);
+                    if s.unreadable {
+                        return s;
+                    }
+                }
+                tpc += 1;
+            }
+        }
+        gpc += 1;
+    }
+    s
+}
+
+fn scan_tpc(bar: &impl super::MmioAccess, s: &mut Scan, gpc: u32, tpc: u32, base: u32) {
+    let exception = bar.read32(base + TPC_EXCEPTION);
+    if unreadable(exception) {
+        s.unreadable = true;
+        return;
+    }
+    if exception == 0 {
+        return;
+    }
+    s.tpcs += 1;
+    let mut sm = 0;
+    while sm < 2 {
+        let mut words = [0u32; SM_WORDS.len()];
+        let mut i = 0;
+        while i < SM_WORDS.len() {
+            words[i] = bar.read32(base + 0x700 + sm * SM_STRIDE + SM_WORDS[i]);
+            i += 1;
+        }
+        s.sms += 1;
+        if unreadable(words[1]) {
+            s.unreadable = true;
+            return;
+        }
+        if words[1] & 0xffff != 0 {
+            if s.sms_in_error == 0 {
+                s.first = Sm {
+                    unit: gpc << 16 | tpc << 8 | sm,
+                    control: words[0],
+                    error: words[1],
+                    error2: words[2],
+                    pc: [words[6], words[7]],
+                };
+            }
+            s.sms_in_error += 1;
+        }
+        sm += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+
+    /// Reads of the same words that stock makes and the scan does not.
+    const SKIPPED: usize = 2256;
+    const REST: usize = 7;
 
     #[test]
     fn the_measured_routes_name_leaf_6_bit_0() {
@@ -493,5 +636,152 @@ mod tests {
         let mut e = stopped(0x10b0, 1);
         let _ = service_method(&mut e, 0);
         assert_eq!(e.log.borrow().len(), 25);
+    }
+
+    /// One of the four traced exception services up to `400100h` <-
+    /// `00200000h`: the reads the scan may make, stock's writes, and the
+    /// poll (`P count`).
+    struct Trace {
+        rows: std::vec::Vec<(char, u32, u32)>,
+        at: core::cell::Cell<usize>,
+        skipped: core::cell::Cell<usize>,
+    }
+
+    impl Trace {
+        fn load(text: &str) -> Self {
+            let rows = text
+                .lines()
+                .map(|l| {
+                    let mut f = l.split(' ');
+                    let kind = f.next().and_then(|k| k.chars().next()).expect("kind");
+                    let a = u32::from_str_radix(f.next().expect("word"), 16).expect("hex");
+                    let b = f
+                        .next()
+                        .map_or(0, |v| u32::from_str_radix(v, 16).expect("hex"));
+                    (kind, a, b)
+                })
+                .collect();
+            Self {
+                rows,
+                at: core::cell::Cell::new(0),
+                skipped: core::cell::Cell::new(0),
+            }
+        }
+    }
+
+    /// Answers each read with the next read of that word in the trace:
+    /// the scan's reads must be a subsequence of stock's.
+    impl crate::gpu::MmioAccess for Trace {
+        fn read32(&self, offset: u32) -> u32 {
+            let mut at = self.at.get();
+            loop {
+                let row = *self
+                    .rows
+                    .get(at)
+                    .unwrap_or_else(|| panic!("{offset:#x} is not read here by stock"));
+                at += 1;
+                if row.0 == 'R' && row.1 == offset {
+                    self.at.set(at);
+                    return row.2;
+                }
+                if row.0 == 'R' {
+                    self.skipped.set(self.skipped.get() + 1);
+                }
+            }
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) {
+            panic!("the scan writes {offset:#x} <- {value:#x}");
+        }
+    }
+
+    const UNITS: [&str; 4] = [
+        include_str!("../../../../perf/traces/2026-12-26-stock-nowait-gr-exception/units.1.txt"),
+        include_str!("../../../../perf/traces/2026-12-26-stock-nowait-gr-exception/units.2.txt"),
+        include_str!("../../../../perf/traces/2026-12-26-stock-nowait-gr-exception/units.3.txt"),
+        include_str!("../../../../perf/traces/2026-12-26-stock-nowait-gr-exception/units.4.txt"),
+    ];
+
+    /// The scan against each of the four traced services: its reads are
+    /// stock's in stock's order, it writes nothing, and it finds the 11
+    /// GPCs, 85 TPCs and 170 SMs stock walks.
+    #[test]
+    fn the_scan_reads_what_stock_reads_in_all_four_traces() {
+        let mut errors = std::vec::Vec::new();
+        for text in UNITS {
+            let trace = Trace::load(text);
+            // Stock's first reads, which the interrupt routine makes here.
+            while trace.rows[trace.at.get()] != ('R', EXCEPTION, 0x0100_0000) {
+                trace.at.set(trace.at.get() + 1);
+            }
+            let found = scan(&trace);
+            assert_eq!(
+                (found.gpc_pending, found.gpcs, found.tpcs, found.sms),
+                (0x7ff, 11, 85, 170)
+            );
+            assert_eq!(found.sms_in_error, 170);
+            assert!(!found.unreadable);
+            // GPC 0, TPC 0, SM 0, with the engine's code 17h.
+            assert_eq!(found.first.unit, 0);
+            assert_eq!(found.first.control, 0x1c01);
+            assert_eq!(found.first.error & 0xff00_ffff, 0x0800_0017);
+            assert_eq!(found.first.error2, 4);
+            errors.push(found.first.error);
+            // What stock reads of these words and the scan does not: its
+            // look ahead over GPC 0, and its repeated reads around the
+            // control write and the poll.
+            let rest = trace.rows[trace.at.get()..]
+                .iter()
+                .filter(|r| r.0 == 'R')
+                .count();
+            assert_eq!((trace.skipped.get(), rest), (SKIPPED, REST));
+        }
+        // The four differ in the bits above the code.
+        assert!(errors.iter().any(|e| *e != errors[0]));
+    }
+
+    #[test]
+    fn stocks_writes_in_the_unit_phase_are_the_same_in_all_four_traces() {
+        let writes = |text: &str| -> std::vec::Vec<(u32, u32)> {
+            Trace::load(text)
+                .rows
+                .iter()
+                .filter(|r| r.0 == 'W')
+                .map(|r| (r.1, r.2))
+                .collect()
+        };
+        let first = writes(UNITS[0]);
+        // Per TPC the enable, per SM the control word with bit 31, and for
+        // every fifth SM the control word again without it.
+        assert_eq!(first.iter().filter(|w| w.1 == 0x8000_1c01).count(), 170);
+        assert_eq!(first.iter().filter(|w| w.1 == 0x1c01).count(), 34);
+        assert_eq!(first.iter().filter(|w| w.0 & 0xfff == 0x50c).count(), 170);
+        assert_eq!(first.last(), Some(&(INTR, INTR_EXCEPTION)));
+        let mut sm = 0;
+        for pair in first.windows(2) {
+            if pair[0].1 == 0x8000_1c01 {
+                assert_eq!(pair[1] == (pair[0].0, 0x1c01), sm % 5 == 4, "SM {sm}");
+                sm += 1;
+            }
+        }
+        for other in &UNITS[1..] {
+            assert_eq!(writes(other), first);
+        }
+    }
+
+    #[test]
+    fn the_scan_stops_at_a_word_it_cannot_read() {
+        struct Gone;
+        impl crate::gpu::MmioAccess for Gone {
+            fn read32(&self, _: u32) -> u32 {
+                0xbadf_5040
+            }
+            fn write32(&mut self, _: u32, _: u32) {
+                panic!("a write");
+            }
+        }
+        let found = scan(&Gone);
+        assert!(found.unreadable);
+        assert_eq!((found.gpcs, found.tpcs, found.sms), (0, 0, 0));
     }
 }
