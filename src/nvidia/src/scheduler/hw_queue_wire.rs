@@ -142,7 +142,9 @@ pub struct QueueReply {
     /// `+4Ch`: the channel's id (result of control `0080170Dh`); MEASURED
     /// one value per queue. User mode sends it back in every submission.
     pub channel_id: u32,
-    /// `+50h`: usable GPFIFO entries.
+    /// `+50h`: ring entries per buffer in flight. MEASURED 2AAh on the 3D
+    /// node and 100h on the copy node for rings of 2000h entries (TU106),
+    /// the ring divided by the node's `MaxInFlightHwQueueBuffers`.
     pub usable_entries: u32,
 }
 
@@ -177,8 +179,9 @@ pub struct Kick {
     pub ring_va: u64,
     /// Channel id, as returned at `+4Ch` of the queue reply.
     pub channel_id: u32,
-    /// Ring entries.
-    pub entries: u32,
+    /// Entries this submission adds, never zero in a valid kick. This is not
+    /// the ring size: MEASURED 1 to 10 on rings of 2000h entries (TU106).
+    pub count: u32,
 }
 
 /// A parsed user submission to a hardware queue.
@@ -206,9 +209,13 @@ impl Submission {
 /// Parse the user-mode submit record (READ for the header, MEASURED for
 /// the user-ring fields): `'ADVN'`, word `+6` = 1, header size `+0Ch` =
 /// 180h, GP count `+14h`, flags `+178h`; with the user-ring flag: put
-/// `+78h`, ring VA `+7Ch`, channel id `+8Ch`, entries `+90h`; with the
+/// `+78h`, ring VA `+7Ch`, channel id `+8Ch`, new entries `+90h`; with the
 /// linked flag: count `+94h`, then 1Ch records
-/// `{put, ring VA, 8 bytes, channel id, entries}` from `+98h`.
+/// `{put, ring VA, 8 bytes, channel id, new entries}` from `+98h`.
+///
+/// Zero new entries falls back as in stock (READ): the queue's own to the
+/// GP count at `+14h` (`140E63755h`), a linked one to the queue's own
+/// (`140E399DDh`).
 ///
 /// Only the user-ring form is accepted here: it is the only form seen from
 /// user mode with hardware scheduling on. A record without that flag is
@@ -231,11 +238,12 @@ pub fn parse_submission(data: &[u8]) -> Result<Submission, NvStatus> {
     if flags & SUBMIT_FLAG_USER_RING == 0 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    let or = |count: u32, fallback: u32| if count != 0 { count } else { fallback };
     let own = Kick {
         put: u32_at(data, 0x78).ok_or(bad)?,
         ring_va: u64_at(data, 0x7C).ok_or(bad)?,
         channel_id: u32_at(data, 0x8C).ok_or(bad)?,
-        entries: u32_at(data, 0x90).ok_or(bad)?,
+        count: or(u32_at(data, 0x90).ok_or(bad)?, gp_count),
     };
     let mut linked = [Kick::default(); MAX_LINKED];
     let mut linked_count = 0;
@@ -250,7 +258,7 @@ pub fn parse_submission(data: &[u8]) -> Result<Submission, NvStatus> {
                 put: u32_at(data, at).ok_or(bad)?,
                 ring_va: u64_at(data, at + 4).ok_or(bad)?,
                 channel_id: u32_at(data, at + 0x14).ok_or(bad)?,
-                entries: u32_at(data, at + 0x18).ok_or(bad)?,
+                count: or(u32_at(data, at + 0x18).ok_or(bad)?, own.count),
             };
         }
     }
@@ -274,15 +282,17 @@ pub struct BoundRing {
 }
 
 /// Check a kick against the queue it names before anything is written.
-/// A kick must name the queue's own channel and ring and a put index
-/// inside the ring; a foreign channel id is never written to. A dead
+/// A kick must name the queue's own channel and ring, a put index inside
+/// the ring and between one entry and one less than the ring holds (READ,
+/// `140E38FF4h` and `140E399EBh`); a foreign channel id is never written to. A dead
 /// channel gets `INVALID_ARGUMENT` with nothing written and no record, as
 /// stock returns `STATUS_INVALID_PARAMETER` there (READ).
 pub fn check_kick(kick: &Kick, ring: &BoundRing) -> Result<u32, NvStatus> {
     if ring.dead
         || kick.channel_id != ring.channel_id
         || kick.ring_va != ring.ring_va
-        || kick.entries != ring.entries
+        || kick.count == 0
+        || kick.count >= ring.entries
         || kick.put >= ring.entries
     {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -499,14 +509,14 @@ mod tests {
         d[0x78..0x7C].copy_from_slice(&7u32.to_le_bytes());
         d[0x7C..0x84].copy_from_slice(&0x0400_0000u64.to_le_bytes());
         d[0x8C..0x90].copy_from_slice(&0x46u32.to_le_bytes());
-        d[0x90..0x94].copy_from_slice(&0x2000u32.to_le_bytes());
+        d[0x90..0x94].copy_from_slice(&5u32.to_le_bytes());
         d[0x94..0x98].copy_from_slice(&(linked.len() as u32).to_le_bytes());
         for (i, k) in linked.iter().enumerate() {
             let at = 0x98 + i * LINKED_SIZE;
             d[at..at + 4].copy_from_slice(&k.put.to_le_bytes());
             d[at + 4..at + 12].copy_from_slice(&k.ring_va.to_le_bytes());
             d[at + 0x14..at + 0x18].copy_from_slice(&k.channel_id.to_le_bytes());
-            d[at + 0x18..at + 0x1C].copy_from_slice(&k.entries.to_le_bytes());
+            d[at + 0x18..at + 0x1C].copy_from_slice(&k.count.to_le_bytes());
         }
         d[0x178..0x17C].copy_from_slice(&flags.to_le_bytes());
         d
@@ -519,13 +529,13 @@ mod tests {
                 put: 3,
                 ring_va: 0x0469_4000,
                 channel_id: 0x48,
-                entries: 0x2000,
+                count: 3,
             },
             Kick {
                 put: 1,
                 ring_va: 0x046A_4000,
                 channel_id: 0x47,
-                entries: 0x2000,
+                count: 0,
             },
         ];
         let s = parse_submission(&submit_data(0x50, &linked)).unwrap();
@@ -536,9 +546,11 @@ mod tests {
                 put: 7,
                 ring_va: 0x0400_0000,
                 channel_id: 0x46,
-                entries: 0x2000
+                count: 5
             }
         );
+        // A linked record without a count takes the queue's own.
+        assert_eq!((s.linked[0].count, s.linked[1].count), (3, 5));
         let ids: [u32; 3] = {
             let mut it = s.kicks().map(|k| k.channel_id);
             [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]
@@ -561,6 +573,12 @@ mod tests {
         let mut d = good;
         d[0x14] = 1;
         assert_eq!(parse_submission(&d), bad);
+        // No count of its own: the GP count stands in.
+        let mut d = [0u8; SUBMIT_HEADER_SIZE + 16];
+        d[..SUBMIT_HEADER_SIZE].copy_from_slice(&good);
+        d[0x90] = 0;
+        d[0x14] = 2;
+        assert_eq!(parse_submission(&d).unwrap().own.count, 2);
         // No user ring: not this module's form.
         assert_eq!(
             parse_submission(&submit_data(0, &[])),
@@ -587,9 +605,12 @@ mod tests {
             put: 0x1FFF,
             ring_va: 0x0400_0000,
             channel_id: 0x46,
-            entries: 0x2000,
+            count: 1,
         };
         assert_eq!(check_kick(&kick, &ring), Ok(0x1FFF));
+        for (count, ok) in [(0, false), (0x1FFF, true), (0x2000, false)] {
+            assert_eq!(check_kick(&Kick { count, ..kick }, &ring).is_ok(), ok);
+        }
         let bad = Err(NvStatus::INVALID_ARGUMENT);
         assert_eq!(
             check_kick(
@@ -615,16 +636,6 @@ mod tests {
             check_kick(
                 &Kick {
                     ring_va: 0x1000,
-                    ..kick
-                },
-                &ring
-            ),
-            bad
-        );
-        assert_eq!(
-            check_kick(
-                &Kick {
-                    entries: 0x1000,
                     ..kick
                 },
                 &ring

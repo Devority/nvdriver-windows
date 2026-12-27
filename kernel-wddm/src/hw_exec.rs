@@ -3065,20 +3065,20 @@ impl HwExecManager {
 
     /// The member of channel `ch_idx` that is the hardware queue user mode
     /// names by `channel_id` (the id it was told at creation: the low word
-    /// of the member's token), with exactly this ring.
+    /// of the member's token), with this ring and room for `count` entries.
     pub fn find_queue_ring(
         &self,
         ch_idx: usize,
         channel_id: u32,
         ring_va: u64,
-        entries: u32,
+        count: u32,
     ) -> Option<usize> {
         let ch = self.channels.get(ch_idx)?;
         (0..GP_PRODUCER).find(|&s| {
             let sib = &ch.siblings[s];
             sib.ready
-                && sib.user_ring != 0
-                && sib.user_ring == entries
+                && count != 0
+                && count < sib.user_ring
                 && sib.gpfifo_va == ring_va
                 && sib.work_submit_token & 0xffff == channel_id
         })

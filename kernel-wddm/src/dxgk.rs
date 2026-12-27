@@ -6330,7 +6330,7 @@ unsafe fn bind_queue_ring(
     request: &nv_win_core::scheduler::hw_queue_wire::QueueRequest,
     arg: &mut DxgkArgCreateHwQueue,
 ) {
-    use nv_win_core::scheduler::hw_queue_wire::{write_queue_reply, QueueReply};
+    use nv_win_core::scheduler::hw_queue_wire::{write_queue_reply, QueueReply, MAX_IN_FLIGHT_3D};
     let Some(entries) = request.ring_entries() else {
         return;
     };
@@ -6361,8 +6361,8 @@ unsafe fn bind_queue_ring(
         return;
     }
     // The fields whose meaning is established. The channel id is the
-    // token's low word (INFERRED); group id and usable entries are not
-    // derived from stock yet (see `hwq`).
+    // token's low word (INFERRED); the group id is not derived from
+    // stock yet (see `hwq`). Only node 0 binds, so its limit applies.
     if !arg.p_private_driver_data.is_null() {
         let data = unsafe {
             core::slice::from_raw_parts_mut(
@@ -6376,7 +6376,7 @@ unsafe fn bind_queue_ring(
                 queue_id: u64::from(handle),
                 group_id: 0,
                 channel_id: token & 0xffff,
-                usable_entries: entries - 1,
+                usable_entries: entries / MAX_IN_FLIGHT_3D,
             },
         );
     }
@@ -6403,7 +6403,7 @@ unsafe fn kick_queue_rings(
     // either started on all its channels or on none.
     let member =
         |hw: &HwExecManager, i: usize, kick: &nv_win_core::scheduler::hw_queue_wire::Kick| {
-            hw.find_queue_ring(ch, kick.channel_id, kick.ring_va, kick.entries)
+            hw.find_queue_ring(ch, kick.channel_id, kick.ring_va, kick.count)
                 // The first kick is the queue's own.
                 .filter(|&s| (i != 0 || s == slot) && hw.can_kick_queue_ring(ch, s, kick.put))
         };
@@ -6576,7 +6576,7 @@ unsafe fn submit_to_tracked_queue(
                 klog::record(
                     b"HwQKick",
                     u64::from(handle) | u64::from(kick.channel_id) << 32,
-                    u64::from(kick.put) | u64::from(kick.entries) << 32,
+                    u64::from(kick.put) | u64::from(kick.count) << 32,
                     kick.ring_va,
                     u64::from(s.flags) | u64::from(s.gp_count) << 32,
                 );
