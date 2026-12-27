@@ -81,14 +81,18 @@ pub const fn division(fb_bytes: u64) -> Division {
     }
 }
 
-/// The part of `bar1_bytes` that may back the local segment. A BAR1 as large
-/// as the video memory must not hand out what the driver or GSP-RM keeps.
+/// Size of the local segment, before [`local_bytes`].
+///
+/// The segment is not `CpuVisible`: the CPU reaches it through the host
+/// aperture, a range of BAR1. So a board that reported its size offers all
+/// video memory below the driver's part, also behind a small BAR1. Without a
+/// report the old limit stays, the BAR1 size.
 pub const fn local_span(bar1_bytes: u64, fb_bytes: u64) -> u64 {
     let own = division(fb_bytes).own;
-    if bar1_bytes < own {
-        bar1_bytes
-    } else {
+    if fb_bytes >= 2048 << 20 || bar1_bytes >= own {
         own
+    } else {
+        bar1_bytes
     }
 }
 
@@ -269,10 +273,11 @@ mod division_tests {
                 }
             );
             assert_eq!(local_span(32 << 30, fb), 30 << 30);
-            assert_eq!(local_span(256 * MIB, fb), 256 * MIB);
+            assert_eq!(local_span(256 * MIB, fb), 30 << 30);
         }
         // Not reported yet: the old limit, and no window of the driver fits.
         assert_eq!(local_span(32 << 30, 0), 30 << 30);
+        assert_eq!(local_span(256 * MIB, 0), 256 * MIB);
         assert_eq!(division(0).end, 0);
     }
 
@@ -285,11 +290,10 @@ mod division_tests {
             assert_eq!(d.end % (64 * MIB), 0);
             // More than the 145.6 MiB that GSP-RM used on 24467 MiB.
             assert!(fb - d.end >= 192 * MIB && fb - d.end < 256 * MIB);
-            // Resizable BAR covers the whole board and more.
-            for bar1 in [fb, 16 << 30, 32 << 30] {
-                assert_eq!(local_bytes(local_span(bar1, fb)), d.own.min(bar1));
+            // With Resizable BAR or a 256 MiB BAR1 alike.
+            for bar1 in [256 * MIB, fb, 16 << 30, 32 << 30] {
+                assert_eq!(local_bytes(local_span(bar1, fb)), d.own);
             }
-            assert_eq!(local_bytes(local_span(256 * MIB, fb)), 256 * MIB);
         }
     }
 }
