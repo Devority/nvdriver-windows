@@ -1,25 +1,26 @@
-//! The CPU scheduler-log ring writes at 621.47 `14191d973..9d2`.
-//! The caller must hold the engine mutex; notification and buffer lifetime
-//! are separate and must be established before this can be used by a DDI.
+//! Offline model of the 621.47 `14191d973..9d2` ring writes on an exclusively
+//! borrowed buffer. Stock reaches this writer under engine mutex `+0x388`.
+//! The `140e3c0c0` path uses spinlock `+0x380` and a different store order;
+//! matching final bytes does not model its synchronization or pin the ring.
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Header {
-    pub index: u32,
-    pub wraps: u32,
-    pub count: u64,
-    pub reserved: [u64; 2],
+struct Header {
+    index: u32,
+    wraps: u32,
+    count: u64,
+    reserved: [u64; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Record {
-    pub timestamp: u64,
-    pub zero: u32,
-    pub reserved0: u32,
-    pub context: u64,
-    pub kind: u32,
-    pub reserved1: u32,
+struct Record {
+    timestamp: u64,
+    zero: u32,
+    reserved0: u32,
+    context: u64,
+    kind: u32,
+    reserved1: u32,
 }
 
 const _: () = {
@@ -33,22 +34,19 @@ const _: () = {
 
 /// 1418c0868..0929, after adapter and node checks. Read the CPU header
 /// only for a nonzero count with a valid threshold and both addresses.
-/// Passing this check does not authorize retiring the old ring.
-pub fn valid_buffer(
-    count: u32,
-    threshold: u32,
-    gpu_address: u64,
-    cpu_header: Option<&Header>,
-) -> bool {
+/// The caller supplies an already readable header; this is only an input
+/// predicate, independent of status selection, publication and retirement.
+fn valid_buffer(count: u32, threshold: u32, gpu_address: u64, cpu_header: Option<&Header>) -> bool {
     count == 0
         || (threshold < count
             && gpu_address != 0
             && cpu_header.is_some_and(|h| h.count == u64::from(count)))
 }
 
-/// Write one record and return whether the new index reached the threshold.
-/// Invalid or incomplete rings are refused without writing.
-pub fn append(
+/// Write one record and report threshold equality, without publishing an
+/// interrupt. Model bounds checks refuse invalid rings without writing;
+/// they are not a stock status contract.
+fn append(
     header: &mut Header,
     records: &mut [Record],
     threshold: u32,

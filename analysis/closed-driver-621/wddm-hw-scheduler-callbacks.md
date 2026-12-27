@@ -67,8 +67,8 @@ what it is given (stock only traces nonzero values there).
 
 None of these four is a plain success stub in stock. Priority bands, focus
 and context properties reach a scheduler object when its mode is on, and the
-log buffer expects the driver to write entries afterwards. The writer of the
-log entries and the engine flag bits remain unread.
+log buffer expects the driver to write entries afterwards. The paths below
+identify two CPU writers; GPU/firmware access and retirement remain unresolved.
 
 ## Scheduler objects: initial dispatch mapping [A]
 
@@ -131,10 +131,11 @@ these CPU paths, not quiescence of GPU or firmware accesses.
 Three Unicorn probes of the original instructions, with the notification
 call intercepted, cover ordinary advance, threshold match, and wrap with
 counter overflow. The record's two reserved dwords remained unchanged.
-`src/nvidia/src/scheduler/hw_log.rs` implements just the checked ring-write
-portion and has matching tests. It does not publish a callback, notify the
-OS, update the engine's last-event fields, or manage the buffer lifetime.
-Those and the other scheduler path remain prerequisites for a live DDI.
+`src/nvidia/src/scheduler/hw_log.rs` models the checked ring-write portion
+only in tests, using exclusive borrows. It checks final ring state and
+threshold equality. A live DDI still needs CPU-writer synchronization,
+store ordering, OS notification, last-event updates, and buffer lifetime
+across reset or invalidation, including GPU and firmware access.
 
 ## Notification and lifetime [A], [E]
 
@@ -150,15 +151,18 @@ that field and calls slot `+0x88`. These match the WDK's
 
 Four Unicorn probes of `140e3ea10`, intercepting the zero-fill and
 notification calls, cover three node/engine pairs and a null context.
-`DxgkArgCbNotifyInterruptData::scheduling_log` builds the same packet;
-it does not call any OS callback.
+The miniport's test-only `DxgkArgCbNotifyInterruptData::scheduling_log`
+builds the same packet for the non-null cases; it does not call any OS
+callback or model the null-context path.
 
 There is a second CPU writer, `140e3c0c0`, which takes a different
 spinlock at engine `+0x380`, reads the CPU pointer at `+0x3c0`, and writes
 the same ring. Three Unicorn probes of `140e3c210..260` with ordinary,
 threshold and overflow-wrap inputs produce the same final bytes and
 indices as the first writer. The second writer stores the timestamp first,
-not last; the model is not a concurrency or store-order proof for this path.
+not last. The Rust test exercises only the mutex-path model; the three
+direct-writer probes establish final bytes, not a Rust model or a
+concurrency/store-order proof for the direct path.
 The `14191de70` pointer replacement uses mutex `+0x388`, not that spinlock.
 Their surrounding synchronization and GPU or firmware writes are not yet
 established. In particular, the WDK requires the
@@ -225,8 +229,9 @@ zero count with nonzero fields) recorded exactly: wait on `+0x388`,
 write threshold, CPU address, GPU address, release `+0x388`. The last
 case hit three diagnostics and still stored all fields. Wait and release
 were intercepted; these tests establish ordering within one call only.
-`hw_log::valid_buffer` checks the seven buffer inputs independently of
-adapter selection and publication.
+The test-only `hw_log::valid_buffer` checks the seven buffer inputs.
+It does not model the full setter status sequence, adapter selection,
+or publication.
 
 ## Outer caller and forced interleaving [A, E]
 

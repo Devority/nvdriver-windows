@@ -207,9 +207,10 @@ pub struct DxgkArgCbNotifyInterruptData {
     pub _pad2: u32,
 }
 
+#[cfg(test)]
 impl DxgkArgCbNotifyInterruptData {
     /// SchedulingLogInterrupt's node and engine occupy the first two union words.
-    pub fn scheduling_log(node: u32, engine: u32) -> Self {
+    fn scheduling_log(node: u32, engine: u32) -> Self {
         Self {
             interrupt_type: 15,
             _pad0: 0,
