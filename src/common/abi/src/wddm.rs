@@ -1535,25 +1535,23 @@ mod tests {
     }
 
     #[test]
-    fn only_an_exact_trial_value_raises_the_registration() {
+    fn no_trial_value_raises_the_registration() {
         for trial in [
             None,
             Some(0),
             Some(1),
             Some(0x2600),
+            Some(0x2700),
             Some(0x2701),
             Some(0x3200),
             Some(0xc004),
+            Some(u32::MAX),
         ] {
             assert_eq!(
                 registration_version(trial),
                 DXGKDDI_INTERFACE_VERSION_WDDM2_6
             );
         }
-        assert_eq!(
-            registration_version(Some(0x2700)),
-            DXGKDDI_INTERFACE_VERSION_WDDM2_6
-        );
     }
 
     #[test]

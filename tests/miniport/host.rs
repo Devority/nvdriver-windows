@@ -1,32 +1,55 @@
 //! Offline timing, pool, DMA, BAR and spinlock primitives for the miniport tests.
 //! No entry point, driver imports, hardware, display or device file access.
-use crate::nt::{KSpinLock, Kirql};
+use crate::nt::{DeviceObject, DriverObject, Irp, KSpinLock, Kirql, UnicodeString};
 use core::sync::atomic::{AtomicUsize, Ordering};
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn DbgPrintEx(_: u32, _: u32, _: *const u8, _: ...) -> i32 {
+    0
+}
+
+// Registration links the dispatch and startup paths but must never execute them.
+#[unsafe(no_mangle)]
+extern "system" fn IoCreateDevice(
+    _: *mut DriverObject,
+    _: u32,
+    _: *const UnicodeString,
+    _: u32,
+    _: u32,
+    _: u8,
+    _: *mut *mut DeviceObject,
+) -> i32 {
+    unreachable!()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn IoCreateSymbolicLink(_: *const UnicodeString, _: *const UnicodeString) -> i32 {
+    unreachable!()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn IoDeleteDevice(_: *mut DeviceObject) {
+    unreachable!()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn IoDeleteSymbolicLink(_: *const UnicodeString) -> i32 {
+    unreachable!()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn IofCompleteRequest(_: *mut Irp, _: i8) {
+    unreachable!()
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn KeQueryActiveProcessorCountEx(_: u16) -> u32 {
+    unreachable!()
+}
 
 // SAFETY: these names match the extern declarations in nt.rs. The test
 // executable does not link ntoskrnl or hal. Each lock points to a valid,
 // aligned, zero-initialized usize accessed atomically while the tests run.
-// Linked, never run: a test builds the whole DDI table, which keeps every
-// callback alive for the linker.
-#[unsafe(no_mangle)]
-unsafe extern "system" fn KeQueryActiveProcessorCountEx(_: u16) -> u32 {
-    unreachable!()
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn DbgPrintEx(_: u32, _: u32, _: *const u8) -> crate::nt::NtStatusRaw {
-    unreachable!()
-}
-#[unsafe(no_mangle)]
-unsafe extern "system" fn IoDeleteSymbolicLink(
-    _: *const crate::nt::UnicodeString,
-) -> crate::nt::NtStatusRaw {
-    unreachable!()
-}
-#[unsafe(no_mangle)]
-unsafe extern "system" fn IoDeleteDevice(_: *mut crate::nt::DeviceObject) {
-    unreachable!()
-}
-
 #[unsafe(no_mangle)]
 unsafe extern "system" fn KeAcquireSpinLockRaiseToDpc(lock: *mut KSpinLock) -> Kirql {
     let lock = unsafe { AtomicUsize::from_ptr(lock) };

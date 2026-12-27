@@ -6,6 +6,33 @@
 
 use crate::gpu::chip_arch::ArchFamily;
 
+#[rustfmt::skip]
+mod chips;
+#[rustfmt::skip]
+mod device_names;
+#[cfg(test)]
+#[rustfmt::skip]
+mod device_name_vectors;
+#[cfg(test)]
+mod device_name_tests;
+
+pub use chips::CHIPS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChipTuple {
+    pub architecture: u32,
+    pub implementation: u32,
+    pub soc: u32,
+}
+
+/// Raw `PMC_BOOT_0` (`0x0`), `PMC_BOOT_1` (`0x4`), and `PMC_BOOT_42` (`0xa00`) register values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootRegisters {
+    pub boot0: u32,
+    pub boot1: u32,
+    pub boot42: u32,
+}
+
 pub const NVIDIA_PCI_VENDOR_ID: u16 = 0x10de;
 pub const PCI_CLASS_DISPLAY: u8 = 0x03;
 
@@ -873,6 +900,106 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
         return false;
     }
     admit_pci_device(vendor, device).is_some()
+}
+
+/// Exact `rm_get_device_name` PCI `(device, subvendor, subdevice)` product name lookup.
+/// Matches the pinned 580.178.04 table in `device_names::DEVICE_NAMES`, falling back to
+/// post-580 SKUs (`0x2f06` RTX 5060 and DGX Spark `0x2e12` with subsystem `10de:0000`).
+pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
+    let mut name = None;
+    for &(row_device, row_subvendor, row_subdevice, row_name) in &device_names::DEVICE_NAMES {
+        if row_device != device {
+            continue;
+        }
+        if row_subvendor == 0 && row_subdevice == 0 {
+            name = Some(row_name);
+        } else if row_subvendor == subvendor && row_subdevice == subdevice {
+            name = Some(row_name);
+            break;
+        }
+    }
+    if let Some(name) = name
+        .and_then(|index| device_names::NAMES.get(usize::from(index)))
+        .copied()
+    {
+        return name;
+    }
+    if device == 0x2f06 {
+        return "NVIDIA GeForce RTX 5060";
+    }
+    if device == 0x2e12 && subvendor == NVIDIA_PCI_VENDOR_ID && subdevice == 0 {
+        return "NVIDIA GB10";
+    }
+    "Unknown"
+}
+
+/// GSP-RM capability flags from `_nv031458rm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareCapability {
+    pub supported: bool,
+    pub default_enabled: bool,
+}
+
+/// `_nv031458rm`; `vgpu_host` must be stable across repeated OS queries.
+pub const fn firmware_capability(
+    boot42: u32,
+    soc_display: bool,
+    vgpu_host: bool,
+) -> FirmwareCapability {
+    let arch = (boot42 >> 24) & 63;
+    let supported = soc_display || if vgpu_host { arch > 0x17 } else { arch > 0x15 };
+    FirmwareCapability {
+        supported,
+        default_enabled: supported && !soc_display && !(arch == 0x1b && (boot42 >> 20) & 15 == 0xb),
+    }
+}
+
+/// Looks up a PCI `(device, subvendor, subdevice)` product entry across `PRODUCTS` and `CMP_UNLOCK_PRODUCTS`.
+pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static Product> {
+    let mut generic = None;
+    for p in PRODUCTS.iter().chain(CMP_UNLOCK_PRODUCTS.iter()) {
+        if p.device != device {
+            continue;
+        }
+        if (p.subvendor.is_some() || p.subdevice.is_some())
+            && p.subvendor == Some(subvendor)
+            && p.subdevice == Some(subdevice)
+        {
+            return Some(p);
+        }
+        if p.subvendor.is_none() && p.subdevice.is_none() {
+            generic = Some(p);
+        }
+    }
+    generic
+}
+
+/// Extracts the SoC key from `PMC_BOOT_0` (matching the 580.178.04 `CHIPS` matcher).
+pub const fn soc_key(boot0: u32) -> u32 {
+    let a = (boot0 >> 8) & 255;
+    let mut b = (boot0 >> 4) & 15;
+    if a == 0x23 && b == 10 {
+        b = 4;
+    }
+    (a << 4) | b
+}
+
+/// Exact 113-tuple 580.178.04 factory chip dispatch gate.
+pub fn chip_dispatch(boot0: u32, boot42: u32, factory_slots: &[bool; 113]) -> Option<usize> {
+    CHIPS
+        .iter()
+        .enumerate()
+        .find(|(i, t)| {
+            factory_slots[*i]
+                && if t.soc == 0 {
+                    boot42 != 0
+                        && t.architecture == (boot42 >> 24) & 63
+                        && t.implementation == (boot42 >> 20) & 15
+                } else {
+                    t.soc == soc_key(boot0)
+                }
+        })
+        .map(|(i, _)| i)
 }
 
 #[cfg(test)]

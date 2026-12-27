@@ -9,6 +9,9 @@ pub mod list;
 pub mod reset;
 
 pub const GET_CLASS_ENGINE_ID: u32 = 0x906f_0101;
+pub const MAX_SUBCONTEXTS: u32 = 64;
+pub const MAX_GROUP_CHANNELS: usize = 128;
+pub const DEFAULT_TIMESLICE_US: u64 = 128 << 3;
 const SOFTWARE: u32 = 0x95a6_f500;
 
 /// Successful 1405AC630 construction remembers the registration owner.
@@ -258,6 +261,34 @@ impl RmServer {
             o.channel_child
         })
     }
+}
+
+/// Verified RM compute and graphics class constants matching `nvdriver/src/nvidia/src/rmapi/channel.rs`.
+pub const CLASS_COMPUTE: u32 = 0xc3c0;
+pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
+pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
+pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
+pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
+pub const CLASS_3D_VOLTA: u32 = 0xc397;
+pub const CLASS_TWOD: u32 = 0x902d;
+/// `KEPLER_INLINE_TO_MEMORY_B`: graphics engine class (`ENG_GR`).
+pub const CLASS_I2M: u32 = 0xa140;
+
+#[inline]
+pub const fn is_compute_class(class: u32) -> bool {
+    matches!(
+        class,
+        CLASS_COMPUTE
+            | CLASS_COMPUTE_MAXWELL_A
+            | CLASS_COMPUTE_MAXWELL_B
+            | CLASS_COMPUTE_PASCAL_A
+            | CLASS_COMPUTE_PASCAL_B
+    )
+}
+
+#[inline]
+pub const fn is_gr_class(class: u32) -> bool {
+    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
 }
 
 #[cfg(test)]

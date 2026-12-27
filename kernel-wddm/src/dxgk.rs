@@ -1733,7 +1733,7 @@ const _: () = {
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_signal_monitored_fence) == 0x480);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_present_to_hw_queue) == 0x488);
     assert!(offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt3) == 0x4c8);
-    // The table ends dxgkrnl reads at 2.6 and 2.7.
+    // End offsets of the WDK 2.6 and 2.7 table prefixes.
     assert!(
         offset_of!(DriverInitializationData, dxgk_ddi_control_interrupt3)
             == DRIVER_INITIALIZATION_DATA_SIZE_WDDM2_6
@@ -1956,10 +1956,7 @@ impl DriverInitializationData {
             table.dxgk_ddi_exchange_pre_start_info = Some(dxgk_ddi_exchange_pre_start_info);
             table.dxgk_ddi_signal_monitored_fence = Some(dxgk_ddi_signal_monitored_fence);
             table.dxgk_ddi_present_to_hw_queue = Some(dxgk_ddi_present_to_hw_queue);
-            // Slot 0x4c8 stays empty. 2.7 is the first version that reads
-            // it, and a 2.7 driver without it keeps the OS on
-            // ControlInterrupt2 for the life of the adapter, as at 2.6.
-            // MiscCaps.IndependentVidPnVSyncControl is 0 to match.
+            // Leave ControlInterrupt3 (0x4c8, added in WDDM 2.7) unregistered.
             table.dxgk_ddi_notify_acpi_event = Some(dxgk_ddi_notify_acpi_event);
             table.dxgk_ddi_query_interface = Some(dxgk_ddi_query_interface);
             table.dxgk_ddi_control_etw_logging = Some(dxgk_ddi_control_etw_logging);
@@ -2608,6 +2605,7 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         unsafe { driver_settings::trial_dword("OcBackOffC") },
         unsafe { driver_settings::trial_dword("OcStopC") },
         unsafe { driver_settings::trial_dword("OcForce") },
+        unsafe { driver_settings::trial_dword("OcHoldMs") },
     );
     unsafe { (*ptr).oc.reset() };
     // Completion by interrupt (issue #153); absent on an installed system.
