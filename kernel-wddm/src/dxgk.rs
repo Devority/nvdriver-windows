@@ -6497,6 +6497,9 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
     }
     let hwq_h = hwq.handle;
     if hwq.tracked {
+        if !hwq::binding_enabled() {
+            return NtStatus::NOT_SUPPORTED.raw();
+        }
         return unsafe { submit_to_tracked_queue(ctx, hwq_h, hwq.progress_cpu_va, arg) };
     }
     let family = unsafe { (&raw const (*ctx).adapter.identity).read() }

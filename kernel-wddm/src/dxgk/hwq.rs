@@ -5,11 +5,8 @@
 //! Bit 0: `DxgkDdiCreateHwQueue`, `DxgkDdiDestroyHwQueue` and
 //! `DxgkDdiSubmitCommandToHwQueue` keep their queues in
 //! `nv_win_core::scheduler::hw_queue::Table` and log what Dxgkrnl passes.
-//! Bit 1: node 0 reports `ContextSchedulingSupported` in its metadata, which
-//! is what makes Dxgkrnl create hardware queues. It is ignored unless bits
-//! 0 and 2 are set too, and it is not yet safe to set on a card (below).
-//! Bit 2: a tracked queue with a user-mode ring gets a channel; its
-//! submissions write the put index and the doorbell.
+//! Bits 1 and 2 request node advertisement and ring binding. Neither can
+//! take effect until the driver can safely run and retire a queue.
 //!
 //! What stock does is known now (621.47 on GB202, 2026-12-26; the records
 //! and rules are in `nv_win_core::scheduler::hw_queue_wire`): one channel
@@ -80,15 +77,12 @@ pub(crate) const fn binding_parts(binding: u32) -> (usize, usize) {
 
 /// Queues get channels.
 pub(crate) fn binding_enabled() -> bool {
-    mode() & (TRACK | BIND) == TRACK | BIND
+    SUBMIT_READY && mode() & (TRACK | BIND) == TRACK | BIND
 }
 
-/// A queue with a user-mode ring can be given a channel and kicked
-/// (`BIND`). Advertising still needs all three bits, and is NOT yet safe
-/// to set on a card: Windows is not asked whether the feature is enabled,
-/// the node list is the one of the mode off, and user mode will send the
-/// context record of the mode on, which this driver does not read yet.
-pub(crate) const SUBMIT_READY: bool = true;
+/// The trial mask cannot supply OS permission, the hardware context
+/// record, or the suspend/reset and ring teardown contracts.
+const SUBMIT_READY: bool = false;
 
 /// The node whose queues become hardware queues: the 3D engine's first
 /// node. READ in 621.47 (`HANDOFF.md`, 2026-12-24): with hardware

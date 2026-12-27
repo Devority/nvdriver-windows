@@ -69,20 +69,17 @@ fn submit(ctx: &mut WddmAdapterContext, queue: *mut WddmHwQueueWrapper, progress
 }
 
 #[test]
-fn mode_keeps_only_its_bits_and_advertising_needs_all_three() {
+fn trial_bits_cannot_override_readiness() {
     assert_eq!(configure(None), 0);
     assert!(!tracking() && !binding_enabled());
     assert_eq!(configure(Some(0xffff_fff8)), 0);
     assert_eq!(configure(Some(0xffff_ffff)), TRACK | ADVERTISE | BIND);
-    assert!(tracking() && binding_enabled());
-    for node in 0..8 {
-        assert_eq!(advertised(node), node == NODE);
-    }
-    // Every smaller set of bits advertises nothing.
-    for mode in 0..(TRACK | ADVERTISE | BIND) {
+    for mode in 0..=(TRACK | ADVERTISE | BIND) {
         configure(Some(mode));
-        assert_eq!(binding_enabled(), mode == TRACK | BIND, "mode {mode}");
+        assert_eq!(tracking(), mode & TRACK != 0);
+        assert!(!binding_enabled(), "mode {mode}");
         for node in 0..8 {
+            assert_eq!(advertised_in(mode, true, node), mode == 7 && node == NODE);
             assert!(!advertised(node), "mode {mode} node {node}");
         }
     }
@@ -108,7 +105,7 @@ fn switch_off_uses_the_old_model_and_leaves_the_table_empty() {
 }
 
 #[test]
-fn node_metadata_changes_only_with_all_three_bits() {
+fn trial_mode_keeps_node_metadata_unchanged() {
     let mut off = [0u8; 0x4a];
     with_adapter(None, |ctx| {
         assert_eq!(
@@ -127,11 +124,6 @@ fn node_metadata_changes_only_with_all_three_bits() {
                 0
             );
         });
-        if mode == TRACK | ADVERTISE | BIND {
-            // Stock's word for its 3D node: bit 0 and 12 in flight.
-            assert_eq!(on[0x44..0x48], 0x000C_0001u32.to_le_bytes());
-            on[0x44..0x48].fill(0);
-        }
         assert_eq!(on[..], off[..], "mode {mode:#x}");
     }
 }
@@ -160,8 +152,8 @@ fn a_queue_that_gets_no_channel_stays_refused_and_its_record_untouched() {
 }
 
 #[test]
-fn a_bound_queue_without_a_live_channel_takes_the_submission_back() {
-    with_adapter(Some(TRACK | BIND), |ctx| {
+fn a_bound_queue_is_refused_before_observing_the_fence() {
+    with_adapter(Some(TRACK | ADVERTISE | BIND), |ctx| {
         let mut c = context(ctx, 7, 0);
         let q = create(&mut c);
         let handle = unsafe { (*q).handle };
@@ -170,27 +162,30 @@ fn a_bound_queue_without_a_live_channel_takes_the_submission_back() {
             ctx.wddm_state.hwq.bind(handle, binding(0, 3)),
             nv_win_abi::NvStatus::OK
         );
-        let mut fence = 0u64;
+        assert_eq!(ctx.wddm_state.hwq.accept(handle, 8), Ok(binding(0, 3)));
+        let mut fence = 8u64;
         unsafe { (*q).progress_cpu_va = core::ptr::from_mut(&mut fence) as usize };
         let mut private = [0u8; 0x180];
         private[0..4].copy_from_slice(b"ADVN");
         private[6] = 1;
         private[0x0C..0x10].copy_from_slice(&0x180u32.to_le_bytes());
         private[0x78] = 5;
-        private[0x90..0x94].copy_from_slice(&0x2000u32.to_le_bytes());
+        private[0x90] = 3;
         private[0x178] = 0x10;
         let mut s: DxgkArgSubmitCommandToHwQueue = unsafe { core::mem::zeroed() };
         s.h_hw_queue = q.cast();
+        s.dma_buffer_virtual_address = 0x1000;
+        s.dma_buffer_size = 8;
         s.hw_queue_progress_fence_id = 9;
         s.dma_buffer_private_data = private.as_mut_ptr().cast();
         s.dma_buffer_private_data_size = 0x180;
-        // Nothing can be kicked: the call fails and nothing stays accepted.
-        assert_ne!(
+        assert_eq!(
             unsafe { dxgk_ddi_submit_command_to_hw_queue(from_mut(ctx).cast(), &s) },
-            0
+            NOT_SUPPORTED
         );
-        assert_eq!(ctx.wddm_state.hwq.submitted(handle), 0);
-        assert_eq!(ctx.wddm_state.hwq.in_flight(handle), 0);
+        assert_eq!(ctx.wddm_state.hwq.submitted(handle), 8);
+        assert_eq!(ctx.wddm_state.hwq.in_flight(handle), 1);
+        assert_eq!(ctx.wddm_state.hwq.observed(handle, 8), 1);
         assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
     });
 }
