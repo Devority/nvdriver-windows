@@ -152,6 +152,59 @@ fn a_queue_that_gets_no_channel_stays_refused_and_its_record_untouched() {
 }
 
 #[test]
+fn tracked_submit_settles_only_the_observed_prefix_before_refusal() {
+    use nv_win_abi::NvStatus;
+    use nv_win_core::scheduler::{hw_queue::DEPTH, hw_queue_wire::SUBMIT_HEADER_SIZE};
+
+    with_adapter(None, |ctx| {
+        let table = &mut ctx.wddm_state.hwq;
+        let handle = table.create(7, 0).unwrap();
+        let key = binding(0, 3);
+        assert_eq!(table.bind(handle, key), NvStatus::OK);
+        // Fill the queue across the low-word wrap. The sample falls between IDs.
+        let first = u64::from(u32::MAX);
+        for i in 0..DEPTH as u64 {
+            assert_eq!(table.accept(handle, first + 2 * i), Ok(key));
+        }
+        let next = first + 2 * DEPTH as u64;
+        assert_eq!(
+            table.accept(handle, next),
+            Err(NvStatus::INSUFFICIENT_RESOURCES)
+        );
+
+        // A complete GP list parses, but the tracked user-ring path refuses it.
+        let mut data = [0u8; SUBMIT_HEADER_SIZE + 8];
+        data[..4].copy_from_slice(b"ADVN");
+        data[6] = 1;
+        data[12..16].copy_from_slice(&(SUBMIT_HEADER_SIZE as u32).to_le_bytes());
+        data[0x14] = 1;
+        data[0x178] = 0x10;
+        let mut arg: DxgkArgSubmitCommandToHwQueue = unsafe { core::mem::zeroed() };
+        arg.dma_buffer_private_data = data.as_mut_ptr().cast();
+        arg.dma_buffer_private_data_size = data.len() as u32;
+        arg.hw_queue_progress_fence_id = next;
+        let fence = first + 1;
+        let va = core::ptr::from_ref(&fence) as usize;
+        // Exercise the inner submit with a live CPU sample, without discovery or MMIO.
+        for expected in [NOT_SUPPORTED, 0xC000_000Du32 as i32] {
+            assert_eq!(
+                unsafe { crate::dxgk::submit_to_tracked_queue(ctx, handle, va, &arg) },
+                expected
+            );
+            assert_eq!(fence, first + 1);
+            assert_eq!(ctx.wddm_state.hwq.submitted(handle), next - 2);
+            assert_eq!(ctx.wddm_state.hwq.in_flight(handle), DEPTH as u32 - 1);
+            arg.dma_buffer_private_data_size -= 1;
+        }
+        let table = &mut ctx.wddm_state.hwq;
+        assert_eq!(table.accept(handle, next), Ok(key));
+        assert_eq!(table.observed(handle, next - 1), DEPTH as u32 - 1);
+        assert_eq!(table.observed(handle, next), 1);
+        assert_eq!(table.observed(handle, next), 0);
+    });
+}
+
+#[test]
 fn a_bound_queue_is_refused_before_observing_the_fence() {
     with_adapter(Some(TRACK | ADVERTISE | BIND), |ctx| {
         let mut c = context(ctx, 7, 0);
