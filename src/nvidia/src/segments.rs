@@ -45,6 +45,53 @@ pub const fn local_bytes(bar1_bytes: u64) -> u64 {
     }
 }
 
+/// First byte of the driver's own part on a 32 GiB board.
+const LARGE_OWN: u64 = 30 << 30;
+/// GR global buffers 64 MiB, ZCull images 128 MiB, `MAIN` images 256 MiB and
+/// the BAR1 tables 8 MiB, in this order. The preemption buffers come after
+/// them and fit only on a 32 GiB board; a smaller one leaves them unbound.
+pub const OWN_BYTES: u64 = 456 << 20;
+
+/// Video memory the driver keeps: `[own, end)`. Windows gets the part below
+/// `own`, GSP-RM the part from `end` up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Division {
+    pub own: u64,
+    pub end: u64,
+}
+
+/// Divide `fb_bytes` of video memory (0: not reported yet).
+///
+/// From 30 GiB up this is the GB202 profile, unchanged. On a smaller board the driver's
+/// part ends at `align_down(fb_bytes - 192 MiB, 64 MiB)`: GSP-RM on a GB203
+/// with 24467 MiB starts its own area 145.6 MiB below the end (measured by
+/// AcidSecs on an RTX PRO 4000 Blackwell with `FB_GET_INFO_V2`).
+pub const fn division(fb_bytes: u64) -> Division {
+    const MIB: u64 = 1 << 20;
+    if fb_bytes < 2048 * MIB || fb_bytes >= LARGE_OWN {
+        return Division {
+            own: LARGE_OWN,
+            end: fb_bytes,
+        };
+    }
+    let end = (fb_bytes - 192 * MIB) & !(64 * MIB - 1);
+    Division {
+        own: end - OWN_BYTES,
+        end,
+    }
+}
+
+/// The part of `bar1_bytes` that may back the local segment. A BAR1 as large
+/// as the video memory must not hand out what the driver or GSP-RM keeps.
+pub const fn local_span(bar1_bytes: u64, fb_bytes: u64) -> u64 {
+    let own = division(fb_bytes).own;
+    if bar1_bytes < own {
+        bar1_bytes
+    } else {
+        own
+    }
+}
+
 pub const fn aperture_bytes(measured: Option<u64>) -> u64 {
     match measured {
         Some(bytes) => bytes,
@@ -203,5 +250,46 @@ impl Placement {
         let allowed = self.read | self.write;
         (allowed & APERTURE_MASK != 0 && aperture != 0 && size <= aperture)
             || (allowed & LOCAL_MASK != 0 && local != 0 && size <= local)
+    }
+}
+
+#[cfg(test)]
+mod division_tests {
+    use super::*;
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_32_gib_board_keeps_its_layout() {
+        for fb in [0x7_f5f0_0000u64, 32607 * MIB, 32 << 30] {
+            assert_eq!(
+                division(fb),
+                Division {
+                    own: 30 << 30,
+                    end: fb
+                }
+            );
+            assert_eq!(local_span(32 << 30, fb), 30 << 30);
+            assert_eq!(local_span(256 * MIB, fb), 256 * MIB);
+        }
+        // Not reported yet: the old limit, and no window of the driver fits.
+        assert_eq!(local_span(32 << 30, 0), 30 << 30);
+        assert_eq!(division(0).end, 0);
+    }
+
+    #[test]
+    fn a_smaller_board_keeps_its_top_from_windows() {
+        for total in [8151u64, 12227, 16303, 24467] {
+            let fb = total * MIB;
+            let d = division(fb);
+            assert_eq!(d.end - d.own, OWN_BYTES);
+            assert_eq!(d.end % (64 * MIB), 0);
+            // More than the 145.6 MiB that GSP-RM used on 24467 MiB.
+            assert!(fb - d.end >= 192 * MIB && fb - d.end < 256 * MIB);
+            // Resizable BAR covers the whole board and more.
+            for bar1 in [fb, 16 << 30, 32 << 30] {
+                assert_eq!(local_bytes(local_span(bar1, fb)), d.own.min(bar1));
+            }
+            assert_eq!(local_bytes(local_span(256 * MIB, fb)), 256 * MIB);
+        }
     }
 }
