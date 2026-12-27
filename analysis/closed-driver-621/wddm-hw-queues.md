@@ -59,30 +59,37 @@ construction) and `1419900c0`.
   `DxgkDdiGetNodeMetadata`): of the flags word at +0x44 only bit 0,
   `ContextSchedulingSupported`, is written; `MaxInFlightHwQueueBuffers` (+0x46)
   comes from adapter+0x3060/+0x3064 (`140e4e280`).
-- WDK (`DXGKARG_SUBMITCOMMANDTOHWQUEUE`): with `RingBufferFenceRelease` = 0 the
-  user-mode driver writes the progress fence as the last instruction of the DMA
-  buffer.
-- INFERRED from the two: the KMD does not write `HwQueueProgressFenceId`. No
-  such write was found in `140e38be0`.
+- [WDK submit contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmddi/ns-d3dkmddi-_dxgkarg_submitcommandtohwqueue):
+  with `RingBufferFenceRelease` clear, the user-mode driver includes the
+  progress-fence write as the last instruction for a user submission. For
+  kernel submissions the KMD encodes the release through
+  `DxgkDdiSignalMonitoredFence`. With the cap set, the KMD/GPU determines how
+  to release the fence after the DMA buffer is no longer in use.
+- READ: the inspected `0x140e38be0` path does not show a direct CPU store of
+  `HwQueueProgressFenceId` through the progress-fence CPU VA. The node
+  metadata read and this path do not establish fence ownership across all
+  submit branches. The separate [kernel release encoder (#409)](https://github.com/nvdriver/nvdriver-windows/blob/457439be3eb35ebf3b63828f25f7fbab86b97cea/analysis/closed-driver-621/wddm-hw-present.md#signalmonitoredfence-a)
+  documents paging, GDI rendering and Present blits.
 
 ## Present and kernel submissions
 
-- WDK (`DXGKDDI_PRESENTTOHWQUEUE`): copies from a source allocation into a
-  DMA buffer for the hardware queue; same `DXGKARG_PRESENT` as
-  `DxgkDdiPresent`. INFERRED: flips (`FlipOnVSyncMmIo`, `FlipCaps` 0x3b) go
-  through `DxgkDdiSetVidPnSourceAddress` and not through this callback.
+- READ: `DxgkDdiPresentToHwQueue` is `0x14189ae30` (slot `+0x488`).
+  It dispatches through the queue's context slot `+0xe8`; that slot resolves
+  to `0x141918650` for the table traced in
+  [#409], with the conditional 2D copy path traced in [#428].
+  `0x14189b440` is `DxgkDdiResetHwEngine` (slot `+0x3a0`); the
+  adapter `+0x378` / engine `+0x48` dispatch belongs to reset ([#384]).
 - READ `140e61790`: with `Flags & 3` (Paging, Present) clear, the private data
   is parsed as user-mode data (`140e63580`); otherwise it is used directly as
   the driver's record, whose type at +0 must be below 6.
-- WDK (`DXGKARG_SUBMITCOMMANDTOHWQUEUE`): for kernel submissions the driver
-  writes the progress fence in response to `DxgkDdiSignalMonitoredFence`.
 
-## Not read
+## Open
 
-- The blt methods of `DxgkDdiPresentToHwQueue` (`14189b440`): it calls through
-  object methods (vtable +0x378, then +0x48; `DxgkDdiPresent` at `14188357c`
-  uses +0x1d8 and +0x2a0) whose targets were not resolved.
-- Preemption and engine reset for hardware queues, and which progress value is
-  reported as lost.
-- The capability (`0xB`) and WDDM version under which hardware queues are
-  offered (#152); node roles 16h/18h (#175).
+- Queue preemption and recovery: when late DMA stops, which progress values
+  are lost, and when a fence page can be reused after a failed release ([#384]).
+- Minimum interface and adapter-start prerequisites for hardware queues and
+  HAGS (#152); scheduling requirements for node roles 16h/18h (#175).
+
+[#384]: https://github.com/nvdriver/nvdriver-windows/blob/9453aa616739a45ca302329b60822b6d89722639/analysis/closed-driver-621/wddm-hw-reset.md
+[#409]: https://github.com/nvdriver/nvdriver-windows/blob/457439be3eb35ebf3b63828f25f7fbab86b97cea/analysis/closed-driver-621/wddm-hw-present.md#present-dispatch-a
+[#428]: https://github.com/nvdriver/nvdriver-windows/blob/cdc0fdf8857a95d865b92edf27981b07488f22f4/analysis/closed-driver-621/wddm-hw-present.md#conditional-2d-copy-selection-a
