@@ -9072,7 +9072,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 unsafe {
                     core::ptr::copy_nonoverlapping(gr_uptr as *const u8, eslice.as_mut_ptr(), bytes)
                 };
-                unsafe { &*(&raw const (*ctx_ptr).rm_server) }.fill_gr_info(identity, eslice);
+                {
+                    let _state_guard =
+                        unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                    unsafe { &*(&raw const (*ctx_ptr).rm_server) }.fill_gr_info(identity, eslice);
+                }
                 unsafe {
                     core::ptr::copy_nonoverlapping(eslice.as_ptr(), gr_uptr as *mut u8, bytes)
                 };
