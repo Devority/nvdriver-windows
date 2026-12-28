@@ -68,8 +68,12 @@ fn shared_readings_require_the_whole_subscription_and_a_live_session() {
     for rejected in [None, Some(0), Some(1), Some(2)] {
         let mut f = Fixture::new();
         let count = rejected.unwrap_or(2) + 1;
-        for slot in 0..count {
-            let cmd = if slot == 0 { 0x2080_0afe } else { 0x2080_0aff };
+        for slot in 0..=count {
+            let cmd = if slot == 0 || slot == count {
+                0x2080_0afe
+            } else {
+                0x2080_0aff
+            };
             let mut hdr = RmControlHeader::request(11, 22, cmd, 0, 0);
             if rejected == Some(slot) {
                 hdr.status = NvStatus::NOT_SUPPORTED.0;
@@ -111,6 +115,18 @@ fn shared_readings_require_the_whole_subscription_and_a_live_session() {
             assert_eq!(commands[p..p + 16], expected);
         }
         assert_eq!(s.shared_temperature(), rejected.is_none().then_some(420));
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count + 1);
+        s.stop_readings(&mut f.bar);
+        assert!(s.rusd_dma.is_some());
+        assert_eq!(s.shared_temperature(), None);
+        let off = s.queues.cmdq_entry(count) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+        let commands = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        let p = off + RM_CONTROL_HEADER_BYTES;
+        assert_eq!(
+            &commands[off + 8..off + 12],
+            &rusd::CMD_INIT_USER_SHARED_DATA.to_le_bytes()
+        );
+        assert_eq!(commands[p..p + 16], [0; 16]);
         s.ready = false;
         assert_eq!(s.shared_temperature(), None);
         s.release_inactive();

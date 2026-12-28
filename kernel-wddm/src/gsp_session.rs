@@ -1324,6 +1324,7 @@ impl GspRuntimeSession {
         }
         let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
         let gsp_active = cpuctl != u32::MAX && (cpuctl & RISCV_CPUCTL_ACTIVE) != 0;
+        self.stop_readings(bar0);
         let refused = self.refusal();
         if let Some(status) = refused {
             // Nothing is sent to a GSP-RM marked fatal or to a GPU that
@@ -1408,14 +1409,15 @@ impl GspRuntimeSession {
         if !self.ready {
             return;
         }
-        // From here nothing else is sent to this GSP-RM.
-        self.ready = false;
         if !bar0.contains32(0) {
+            self.ready = false;
             return;
         }
         if bar0.read32(0) == u32::MAX {
             unsafe { Self::mark_gone(self) };
         }
+        self.stop_readings(bar0);
+        self.ready = false;
         if let Some(status) = self.refusal() {
             klog::record(b"GspShutSkip", u64::from(status.0), 0, 0, 0);
             return;
@@ -3648,6 +3650,24 @@ impl GspRuntimeSession {
         }
         self.rusd_polling = true;
         Ok(())
+    }
+
+    // 621.47 1402d96b0 detaches even after partial setup. Keep DMA until halt.
+    fn stop_readings(&mut self, bar0: &mut MappedBar0) {
+        self.rusd_polling = false;
+        if self.rusd_dma.is_none() || !self.ready || self.refusal().is_some() {
+            return;
+        }
+        let result = self.forward_input_only_control_staged(
+            bar0,
+            self.static_info.internal_client,
+            self.internal_subdevice,
+            rusd::CMD_INIT_USER_SHARED_DATA,
+            &rusd::init_params(false, 0),
+        );
+        if !matches!(result, Ok(NvStatus::OK)) {
+            klog::record(b"RusdStopFail", 0, 0, 0, 0);
+        }
     }
 
     fn readings(&self) -> Option<SharedReadings<'_>> {
