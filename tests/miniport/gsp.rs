@@ -62,6 +62,26 @@ impl Drop for Fixture {
     }
 }
 
+impl GspRuntimeSession {
+    pub(crate) fn mock_subscription(&mut self) {
+        assert!(self.rusd_dma.is_none());
+        self.rusd_dma =
+            unsafe { DmaAllocation::alloc_coherent(GSP_PAGE as usize, DEFAULT_DMA_MAX_PHYS) };
+        self.ready = true;
+        self.rusd_polling = true;
+    }
+
+    pub(crate) fn mock_shared_readings(&mut self, temp_stamp: u64) {
+        let buf = unsafe { self.rusd_dma.as_mut().unwrap().as_bytes_mut() };
+        buf[0x48..0x50].copy_from_slice(&1u64.to_le_bytes());
+        buf[0x54..0x58].copy_from_slice(&180_000u32.to_le_bytes());
+        buf[0x5c..0x60].copy_from_slice(&405_000u32.to_le_bytes());
+        buf[0x64..0x68].copy_from_slice(&600_000u32.to_le_bytes());
+        buf[0x908..0x910].copy_from_slice(&temp_stamp.to_le_bytes());
+        buf[0x910..0x914].copy_from_slice(&(42u32 << 8).to_le_bytes());
+    }
+}
+
 #[test]
 fn shared_readings_require_the_whole_subscription_and_a_live_session() {
     use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
@@ -95,11 +115,8 @@ fn shared_readings_require_the_whole_subscription_and_a_live_session() {
             rejected.map_or(Ok(()), |_| Err(NvStatus::NOT_SUPPORTED))
         );
         assert_eq!(s.shared_temperature(), None);
-        let page = s.rusd_dma.as_mut().unwrap();
-        let dma = page.phys_addr();
-        let buf = unsafe { page.as_bytes_mut() };
-        buf[0x908..0x910].copy_from_slice(&1u64.to_le_bytes());
-        buf[0x910..0x914].copy_from_slice(&(42u32 << 8).to_le_bytes());
+        let dma = s.rusd_dma.as_ref().unwrap().phys_addr();
+        s.mock_shared_readings(1);
         let commands = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
         for slot in 0..count {
             let off =
