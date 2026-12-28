@@ -63,6 +63,62 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn shared_readings_require_the_whole_subscription_and_a_live_session() {
+    use nv_win_core::gpu::gsp_rpc::{RmControlHeader, RM_CONTROL_HEADER_BYTES};
+    for rejected in [None, Some(0), Some(1), Some(2)] {
+        let mut f = Fixture::new();
+        let count = rejected.unwrap_or(2) + 1;
+        for slot in 0..count {
+            let cmd = if slot == 0 { 0x2080_0afe } else { 0x2080_0aff };
+            let mut hdr = RmControlHeader::request(11, 22, cmd, 0, 0);
+            if rejected == Some(slot) {
+                hdr.status = NvStatus::NOT_SUPPORTED.0;
+            }
+            let mut body = [0; RM_CONTROL_HEADER_BYTES];
+            hdr.encode(&[], &mut body).unwrap();
+            let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, body.len() as u32, slot, 0);
+            rpc.rpc_result = 0;
+            pack_message_620(f.page(slot), NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        }
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 11;
+        s.internal_subdevice = 22;
+        let result = unsafe { s.start_readings(&mut f.bar) };
+        assert_eq!(
+            result,
+            rejected.map_or(Ok(()), |_| Err(NvStatus::NOT_SUPPORTED))
+        );
+        assert_eq!(s.shared_temperature(), None);
+        let page = s.rusd_dma.as_mut().unwrap();
+        let dma = page.phys_addr();
+        let buf = unsafe { page.as_bytes_mut() };
+        buf[0x908..0x910].copy_from_slice(&1u64.to_le_bytes());
+        buf[0x910..0x914].copy_from_slice(&(42u32 << 8).to_le_bytes());
+        let commands = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        for slot in 0..count {
+            let off =
+                s.queues.cmdq_entry(slot) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            let expected = match slot {
+                0 => rusd::init_params(true, dma),
+                _ => rusd::set_data_poll_params(rusd::PollRequest {
+                    mask: if slot == 1 { 0 } else { 0x5f },
+                    interval_ms: 250,
+                }),
+            };
+            let p = off + RM_CONTROL_HEADER_BYTES;
+            assert_eq!(commands[p..p + 16], expected);
+        }
+        assert_eq!(s.shared_temperature(), rejected.is_none().then_some(420));
+        s.ready = false;
+        assert_eq!(s.shared_temperature(), None);
+        s.release_inactive();
+        assert!(s.rusd_dma.is_none());
+    }
+}
+
+#[test]
 fn stale_then_fresh_releases_both_dma_slots_in_one_call() {
     let mut f = Fixture::new();
     f.inject(0, 1);

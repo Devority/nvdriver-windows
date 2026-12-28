@@ -2942,6 +2942,11 @@ unsafe fn start_runtime(
         // and before publishing this adapter to the admin interface.
         if gsp.ready && identity.gsp_abi == nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
             uuid = gsp.ordinary_uuid();
+            if identity.boot_id.chip_id == 0x1b3
+                && let Err(status) = unsafe { gsp.start_readings(&mut ctx.bar0_map) }
+            {
+                klog::record(b"RusdFail", u64::from(status.0), 0, 0, 0);
+            }
             let mut last_cmd = 0;
             let status = ctx.rm_server.engines.discover_for_wddm(|cmd, p| {
                 last_cmd = cmd;
@@ -3951,7 +3956,7 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
     }
 }
 
-/// Live output frequencies in kHz (graphics, memory, video) from the firmware's
+/// Live output frequencies in kHz (graphics, memory, video) from RUSD or the firmware's
 /// `2080_1037h` (1788h bytes: input `+14h` = 1, output `+20h`, `+24h`, `+28h`).
 /// `None` when there is no firmware session, no memory, or the control fails.
 ///
@@ -3970,6 +3975,13 @@ unsafe fn live_clocks_khz(ctx: &WddmAdapterContext) -> Option<(u32, u32, u32)> {
     const CLK_1037_SIZE: usize = 0x1788;
     if ctx.gsp_session.is_null() || unsafe { crate::nt::KeGetCurrentIrql() } != 0 {
         return None;
+    }
+    {
+        let _guard = GspLockGuard::acquire(&ctx.gsp_lock);
+        // SAFETY: the session is a separate allocation protected by gsp_lock.
+        if let Some(clocks) = unsafe { ctx.gsp_session.as_ref() }?.shared_clocks() {
+            return Some(clocks);
+        }
     }
     let vp = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, CLK_1037_SIZE, NVWIN_POOL_TAG) };
     if vp.is_null() {
@@ -4260,9 +4272,9 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         let gsp_ptr = unsafe { (&raw const ctx.gsp_session).read() };
                         if !gsp_ptr.is_null() {
                             let gsp = unsafe { &mut *gsp_ptr };
-                            if let Some(t) =
-                                unsafe { gsp.query_live_temp_deci_c(&mut bar0, scratch) }
-                            {
+                            if let Some(t) = gsp.shared_temperature().or_else(|| unsafe {
+                                gsp.query_live_temp_deci_c(&mut bar0, scratch)
+                            }) {
                                 temp_deci_c = t;
                             }
                         }
