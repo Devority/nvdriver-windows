@@ -2470,6 +2470,7 @@ unsafe fn admit_start(
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.word.store(0, Ordering::Release);
     // No completion thread of this adapter exists here (checked above).
+    ctx.hwq_mode = hwq::Mode::default();
     unsafe { ctx.gsp_lock.intr.open() };
     ctx.memsys_state.store(0, Ordering::Release);
     rm_pool::initialize(&mut ctx.rm_server);
@@ -2625,10 +2626,12 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     klog::record(b"TrialIntr", u64::from(intr_mode), 0, 0, 0);
     // Hardware queues (issue #153); absent on an installed system.
     let mask = unsafe { driver_settings::trial_dword("HwQueues") }.unwrap_or(0) & hwq::MASK;
-    let mode = unsafe { hwq::Mode::start(dxgk_interface, mask, hwq::SUBMIT_READY) };
+    // The vector map belongs to this firmware start. Decide before the poller can run.
+    let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
+    let ready = hwq::SUBMIT_READY && initialized >= 0 && intr_mode & 1 != 0;
+    let mode = unsafe { hwq::Mode::start(dxgk_interface, mask, ready, &(*ptr).gsp_lock.intr) };
     unsafe { (*ptr).hwq_mode = mode };
     klog::record(b"TrialHwQ", u64::from(mask), u64::from(mode.enabled), 0, 0);
-    let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
             ptr,
@@ -5377,7 +5380,7 @@ unsafe extern "system" fn hw_completion_poller(start_ctx: Pvoid) {
             continue;
         }
         let state = unsafe { &(*ptr).gsp_lock.intr };
-        if intr::on() != enabled && !state.closed() {
+        if state.wants_interrupts() != enabled && !state.closed() {
             if enabled {
                 unsafe { intr_switch(ptr, IntrSwitch::Mask) };
             } else {

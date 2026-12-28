@@ -32,7 +32,14 @@ fn with_adapter(mode: Option<u32>, f: impl FnOnce(&mut WddmAdapterContext)) {
         storage.assume_init()
     };
     unsafe { ctx.dispatch_mutex.init() };
-    ctx.hwq_mode = unsafe { Mode::start(&ctx.dxgk_interface, mode.unwrap_or(0), SUBMIT_READY) };
+    ctx.hwq_mode = unsafe {
+        Mode::start(
+            &ctx.dxgk_interface,
+            mode.unwrap_or(0),
+            SUBMIT_READY,
+            &ctx.gsp_lock.intr,
+        )
+    };
     f(&mut ctx);
 }
 
@@ -82,8 +89,13 @@ fn trial_bits_cannot_override_readiness() {
 
 #[test]
 fn feature_zero_requires_the_complete_interface_and_explicit_permission() {
+    use crate::dxgk::{contracts, intr};
+    use nv_win_core::gpu::intr_table::VECTORS;
+
+    #[repr(C)]
     #[derive(Default)]
     struct Reply {
+        trace: contracts::InterruptTrace,
         calls: u32,
         status: i32,
         enabled: u8,
@@ -101,10 +113,25 @@ fn feature_zero_requires_the_complete_interface_and_explicit_permission() {
     let mut table: Interface26 = unsafe { core::mem::zeroed() };
     table.prefix.size = size_of::<Interface26>() as u32;
     table.prefix.version = DXGKDDI_INTERFACE_VERSION_WDDM2_6;
+    let interrupts = intr::State::new();
     let start = |table: &Interface26, mask, ready| unsafe {
-        Mode::start(core::ptr::from_ref(table).cast(), mask, ready)
+        Mode::start(core::ptr::from_ref(table).cast(), mask, ready, &interrupts)
     };
     table.prefix.device_handle = (&raw mut reply).cast();
+    contracts::set_interrupt_callbacks(&mut table.prefix);
+    table.is_feature_enabled = Some(query);
+    table.prefix.dxgk_cb_notify_dpc = Some(contracts::dpc_notify);
+    let mut vectors = [0; VECTORS];
+    vectors[2] = 1 << (NODE + 1);
+    interrupts.map_vectors(&vectors);
+    assert!(!start(&table, 7, true).enabled);
+    vectors[2] |= 1 << NODE;
+    interrupts.map_vectors(&vectors);
+    let complete = table.prefix;
+    table.prefix.dxgk_cb_notify_dpc = None;
+    assert!(!start(&table, 7, true).enabled);
+    table.prefix = complete;
+    table.is_feature_enabled = None;
     assert!(!start(&table, 7, true).enabled);
     table.is_feature_enabled = Some(query);
     table.prefix.device_handle = core::ptr::null_mut();
@@ -132,8 +159,12 @@ fn feature_zero_requires_the_complete_interface_and_explicit_permission() {
         assert!(reply.clean && mode.tracking);
         assert_eq!(mode.advertised(NODE), expected);
         assert!(!mode.advertised(NODE + 1));
+        assert_eq!(interrupts.wants_interrupts(), expected);
     }
     assert_eq!(reply.calls, 4);
+    unsafe { interrupts.open() };
+    assert!(!interrupts.wants_interrupts());
+    assert!(!interrupts.covers(1 << NODE));
 }
 
 #[test]

@@ -22,7 +22,7 @@
 //!   low word), the group id and the usable-entries value of the reply,
 //!   and four reply fields whose meaning to user mode is not known
 //!   (`+5Ch`, `+78h`, `+7Ch`, `+84h`);
-//! - the type 0Bh notification for the node (`intr::set_hw_nodes`), the
+//! - proof that the mapped vector fires for the queue on this GPU, the
 //!   release of a queue's channel at destroy, `DxgkDdiResetHwEngine` /
 //!   `DxgkDdiResumeHwEngine` and the type 0Ch fault report;
 //! - the kick takes the firmware lock; stock kicks under a per-node
@@ -81,7 +81,7 @@ const _: () = {
 };
 
 /// Selected once per adapter start. Another adapter cannot grant permission.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Mode {
     pub tracking: bool,
     pub enabled: bool,
@@ -91,7 +91,12 @@ impl Mode {
     /// # Safety
     /// PASSIVE_LEVEL, under StartDevice serialization, before publication.
     /// The interface covers its reported size and its callback is live.
-    pub(super) unsafe fn start(interface: *const DxgkInterface, mask: u32, ready: bool) -> Self {
+    pub(super) unsafe fn start(
+        interface: *const DxgkInterface,
+        mask: u32,
+        ready: bool,
+        interrupts: &super::intr::State,
+    ) -> Self {
         let prefix = unsafe { &*interface };
         let version = prefix.version.min(REGISTERED_INTERFACE);
         let requested = mask & MASK == MASK;
@@ -102,6 +107,11 @@ impl Mode {
             && version == DXGKDDI_INTERFACE_VERSION_WDDM2_6
             && prefix.size as usize >= size_of::<Interface26>()
             && !prefix.device_handle.is_null()
+            && prefix.dxgk_cb_synchronize_execution.is_some()
+            && prefix.dxgk_cb_notify_interrupt.is_some()
+            && prefix.dxgk_cb_queue_dpc.is_some()
+            && prefix.dxgk_cb_notify_dpc.is_some()
+            && interrupts.covers(1 << NODE)
             && let Some(query) = unsafe { (*interface.cast::<Interface26>()).is_feature_enabled }
         {
             // 621.47 1418bc300..1418bc4b6, legacy +1d0h path (no +1e8h in 2.6).
@@ -122,7 +132,7 @@ impl Mode {
                 feature_enabled: allowed,
                 interface_version: version,
                 gpu_mmu: true, // fill_node_metadata sets GpuMmuSupported on every node.
-            }),
+            }) && interrupts.set_hw_nodes(1 << NODE),
         }
     }
 

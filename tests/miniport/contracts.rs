@@ -1744,7 +1744,7 @@ fn diagnostics_sample_before_buffer_checks_and_only_publish_complete_records() {
 }
 
 #[derive(Default)]
-struct InterruptTrace {
+pub(super) struct InterruptTrace {
     delivered: usize,
     packets: std::vec::Vec<[u32; 6]>,
     tails: std::vec::Vec<[u64; 6]>,
@@ -1787,9 +1787,13 @@ unsafe extern "system" fn capture_dpc(handle: Handle) -> u8 {
 
 fn set_trace(ctx: &mut WddmAdapterContext, trace: &mut InterruptTrace) {
     ctx.dxgk_interface.device_handle = from_mut(trace).cast();
-    ctx.dxgk_interface.dxgk_cb_synchronize_execution = Some(run_at_interrupt);
-    ctx.dxgk_interface.dxgk_cb_notify_interrupt = Some(capture_packet);
-    ctx.dxgk_interface.dxgk_cb_queue_dpc = Some(capture_dpc);
+    set_interrupt_callbacks(&mut ctx.dxgk_interface);
+}
+
+pub(super) fn set_interrupt_callbacks(interface: &mut DxgkInterface) {
+    interface.dxgk_cb_synchronize_execution = Some(run_at_interrupt);
+    interface.dxgk_cb_notify_interrupt = Some(capture_packet);
+    interface.dxgk_cb_queue_dpc = Some(capture_dpc);
 }
 
 fn submit_preempt(ctx: &mut WddmAdapterContext, node: u32, fence: u32) {
@@ -5659,7 +5663,7 @@ fn paging_retirement_uses_both_private_snapshots_before_coalescing_dpc_requests(
     });
 }
 
-unsafe extern "system" fn dpc_notify(handle: Handle) {
+pub(super) unsafe extern "system" fn dpc_notify(handle: Handle) {
     unsafe { (*handle.cast::<InterruptTrace>()).delivered += 1 };
 }
 unsafe extern "system" fn already_queued(handle: Handle) -> u8 {
