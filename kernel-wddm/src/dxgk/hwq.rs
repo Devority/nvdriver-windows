@@ -161,7 +161,15 @@ pub(crate) unsafe fn queue_request(
             )
         })
     };
-    nv_win_core::scheduler::hw_queue_wire::parse_queue_request(data)
+    let request = nv_win_core::scheduler::hw_queue_wire::parse_queue_request(data)?;
+    // 140e33d80 checks the base. Keep the whole ring below both private
+    // PD1 slots, including the one a later preemption bind can populate.
+    if request.is_some_and(|r| {
+        r.user_ring() && r.ring_va + u64::from(r.ring_bytes) > crate::hw_exec::KMD_GFXP_VA_BASE
+    }) {
+        return Err(nv_win_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    Ok(request)
 }
 
 /// The user-mode record of `DxgkDdiSubmitCommandToHwQueue`.

@@ -19,6 +19,8 @@
 //! This module holds no channel identifier it could have invented: the
 //! binding is an opaque value given by the caller.
 
+use super::{hw_queue_wire::QueueRequest, monitored_fence::Mode};
+use crate::rmapi;
 use nv_win_abi::NvStatus;
 
 /// Queues of all contexts of one adapter.
@@ -48,6 +50,7 @@ pub enum State {
 #[derive(Clone, Copy, Debug)]
 struct Queue {
     state: State,
+    direct: bool,
     handle: u32,
     context: u32,
     node: u32,
@@ -67,6 +70,7 @@ struct Queue {
 impl Queue {
     const EMPTY: Self = Self {
         state: State::Free,
+        direct: false,
         handle: 0,
         context: 0,
         node: 0,
@@ -135,9 +139,43 @@ impl Table {
     /// `DxgkDdiCreateHwQueue`. Handles are never zero and are not reused
     /// while an entry with the same value exists.
     pub fn create(&mut self, context: u32, node: u32) -> Result<u32, NvStatus> {
+        self.create_with_record(context, node, 0, None).map(|v| v.0)
+    }
+
+    /// 621.47 14191a3b0, queue +e24. The bit-8 list check and publication
+    /// share the caller's state lock. An implicit mode-1 queue counts when
+    /// checking a later bit-8 request but does not itself ask for the check.
+    pub fn create_with_record(
+        &mut self,
+        context: u32,
+        node: u32,
+        class: u32,
+        request: Option<&QueueRequest>,
+    ) -> Result<(u32, Mode), NvStatus> {
         if node >= NODES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        let mode = match request {
+            Some(r) if r.flags & 0x100 != 0 => {
+                if rmapi::channel_engine(node, None) == Some(rmapi::ChannelEngine::Graphics)
+                    && self.queues.iter().any(|q| {
+                        q.context == context
+                            && q.direct
+                            && matches!(q.state, State::Live | State::Held)
+                    })
+                {
+                    return Err(NvStatus::INSUFFICIENT_RESOURCES);
+                }
+                Mode::Graphics3D
+            }
+            Some(r) if r.flags & 0x200 != 0 => Mode::Compute,
+            Some(_) => match rmapi::monitored_fence_mode(node) {
+                Mode::Copy | Mode::Paging => Mode::Paging,
+                _ => Mode::Unset,
+            },
+            None if class == 1 => Mode::Graphics3D,
+            None => Mode::Unset,
+        };
         let mut handle = self.next_handle;
         loop {
             handle = handle.wrapping_add(1);
@@ -157,6 +195,7 @@ impl Table {
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
         *slot = Queue {
             state: State::Live,
+            direct: mode == Mode::Graphics3D,
             handle,
             context,
             node,
@@ -164,7 +203,7 @@ impl Table {
         };
         self.next_handle = handle;
         self.created = self.created.wrapping_add(1);
-        Ok(handle)
+        Ok((handle, mode))
     }
 
     /// Ties a live queue to the caller's channel. Once only.

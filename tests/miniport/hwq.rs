@@ -517,6 +517,108 @@ fn queue_record(flags: u32) -> [u8; 0xB4] {
     d
 }
 
+fn create_record(
+    c: &mut WddmContextWrapper,
+    mut record: [u8; 0xB4],
+) -> Result<*mut WddmHwQueueWrapper, i32> {
+    let original = record;
+    let mut a: DxgkArgCreateHwQueue = unsafe { core::mem::zeroed() };
+    a.private_driver_data_size = record.len() as u32;
+    a.p_private_driver_data = record.as_mut_ptr().cast();
+    a.h_hw_queue = from_mut(c).cast();
+    let status = unsafe { dxgk_ddi_create_hw_queue(from_mut(c).cast(), &mut a) };
+    assert_eq!(record, original);
+    if status == 0 {
+        assert!(!a.h_hw_queue.is_null());
+        Ok(a.h_hw_queue.cast())
+    } else {
+        assert!(a.h_hw_queue.is_null());
+        Err(status)
+    }
+}
+
+#[test]
+fn user_ring_cannot_overlap_the_private_directories() {
+    use crate::hw_exec::{KMD_GFXP_VA_BASE, KMD_GR_VA_BASE};
+    use nv_win_abi::NtStatus;
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 7, 0);
+        let end = KMD_GFXP_VA_BASE;
+        let bad = NtStatus::INSUFFICIENT_RESOURCES.raw();
+        for (flags, base, expected) in [
+            (0x900, end - 0x1_0000, 0),
+            (0x900, end - 0xf000, bad),
+            (0x900, end, bad),
+            (0x900, KMD_GR_VA_BASE, bad),
+            (0x900, 0xff_ffff_f000, bad),
+            (0x100, KMD_GR_VA_BASE, 0),
+        ] {
+            let mut record = queue_record(flags);
+            record[0x18..0x20].copy_from_slice(&base.to_le_bytes());
+            match create_record(&mut c, record) {
+                Ok(q) => {
+                    assert_eq!(expected, 0);
+                    assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+                }
+                Err(status) => assert_eq!(status, expected),
+            }
+            assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+        }
+    });
+}
+
+#[test]
+fn tracked_fence_mode_uses_the_queue_record_and_context_class() {
+    use nv_win_core::rmapi::role_ordinal;
+    use nv_win_core::scheduler::monitored_fence::Mode;
+    with_adapter(Some(TRACK), |ctx| {
+        for (role, class, flags, expected) in [
+            (1, 1, None, Mode::Graphics3D),
+            (1, 2, None, Mode::Unset),
+            (1, 1, Some(0), Mode::Unset),
+            (1, 2, Some(0x1900), Mode::Graphics3D),
+            (1, 2, Some(0xa00), Mode::Compute),
+            (0x18, 2, Some(0), Mode::Unset),
+            (0xb, 2, Some(0), Mode::Paging),
+            (0x1d, 2, Some(0), Mode::Paging),
+            (0xe, 2, Some(0x200), Mode::Compute),
+        ] {
+            let mut c = context(ctx, 7, role_ordinal(role).unwrap());
+            c.policy.class = class;
+            let q = match flags {
+                Some(f) => create_record(&mut c, queue_record(f)).unwrap(),
+                None => create(&mut c),
+            };
+            assert_eq!(unsafe { (*q).fence_mode }, expected);
+            assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        }
+    });
+}
+
+#[test]
+fn explicit_direct_queue_checks_only_its_graphics_context() {
+    use nv_win_abi::NtStatus;
+    with_adapter(Some(TRACK), |ctx| {
+        let mut c = context(ctx, 7, 0);
+        c.policy.class = 1;
+        let first = create(&mut c);
+        let direct = queue_record(0x100);
+        let bad = Err(NtStatus::INSUFFICIENT_RESOURCES.raw());
+        assert_eq!(create_record(&mut c, direct), bad);
+        let mut other = context(ctx, 8, 0);
+        let second = create_record(&mut other, direct).unwrap();
+        let compute = create_record(&mut c, queue_record(0x200)).unwrap();
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 3);
+        assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(first.cast()) }, 0);
+        let third = create_record(&mut c, direct).unwrap();
+        assert_eq!(create_record(&mut c, direct), bad);
+        for q in [second, compute, third] {
+            assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        }
+        assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+    });
+}
+
 #[test]
 fn a_tracked_queue_validates_the_user_mode_record_as_stock_does() {
     with_adapter(Some(TRACK), |ctx| {
@@ -557,15 +659,10 @@ fn a_tracked_queue_validates_the_user_mode_record_as_stock_does() {
                 d
             },
         ] {
-            let mut bad = bad;
-            let mut a: DxgkArgCreateHwQueue = unsafe { core::mem::zeroed() };
-            a.private_driver_data_size = 0xB4;
-            a.p_private_driver_data = bad.as_mut_ptr().cast();
             assert_eq!(
-                unsafe { dxgk_ddi_create_hw_queue(from_mut(&mut *c).cast(), &mut a) },
-                nv_win_abi::NtStatus::INSUFFICIENT_RESOURCES.raw()
+                create_record(&mut c, bad),
+                Err(nv_win_abi::NtStatus::INSUFFICIENT_RESOURCES.raw())
             );
-            assert!(a.h_hw_queue.is_null());
         }
         assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
     });

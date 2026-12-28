@@ -31,8 +31,55 @@ dword at `+0xc` must be nonzero.
   `0x14191a3b0` also copies all eight bytes at `+0x24` to queue `+0xe18`.
 - The parser checks the record alone. Bit 8 also requires adapter
   `+0x3b6c` mask `0x20` and a queue list check in `0x140e36f60`.
-  Bit 11 needs the reserved interval check, a capability bit and engine
-  flags `& 0x02080000`. These need actual adapter and context state.
+  Bit 11 requires bit 4 of the second capability qword and engine flags
+  `& 0x02080000` from adapter slot `+0x278` for context node `+0x80`.
+  The adapter and engine checks still need the hardware schedule.
+
+The stock VA check tests the first byte against the reserved base and
+length. The miniport has its own layout: PD1 slots 510 and 511 span
+`[0xffc0000000, 0x10000000000)`. A later graphics preemption bind can
+populate slot 510. Keep the entire user ring below this range, even
+when the first byte fits. This additional bound is local to the miniport.
+The parser already limits the base to 40 bits and the length to 32.
+
+## Queue mode and ownership [A/D]
+
+`0x14191a3b0` writes the mode at queue `+0xe24`. Without a record it
+sets mode 1 only for context class 1. With a record, bit 8 selects 1
+and bit 9 selects 2. With neither bit, roles `0xb..0x10` and `0x1d`
+select 4. In all other cases the initially zero mode stays zero.
+`0x140e44c50` has no release packet for mode zero; the caller can still
+pad at a page boundary. An explicit compute queue therefore needs the
+compute release even when created on the graphics node.
+
+`0x140e36f60` takes the context spin lock at `+0x338`. For a nonempty
+list and a role in `0x1001c00002` (1, `0x16..0x18`, `0x24`), it rejects
+an explicit bit-8 request if a member already has mode 1. The list
+starts at context `+0x300`. `0x140e36b30` links the queue at `+0x18`,
+so link `+0xe0c` reads queue `+0xe24`. The miniport checks the existing
+members and inserts under the adapter state lock. A destroyed queue
+retained for channel cleanup is no longer a list member.
+
+## RTX 5070 Ti scheduling modes [VM, stock]
+
+WDDMLAB, Windows 26300, 2026-12-28. Joined `KMTQAITYPE_NODEMETADATA`
+(25) to `KMTQAITYPE_UMDRIVERPRIVATE` (0) at `0x7327 + 0x28 * ordinal`
+using the count at `0x77ff`. The two DXGI LUIDs for PCI `10de:2c05`
+returned identical rows within each boot. All nodes report GPU MMU
+and no I/O MMU. The default table was identical after restoring the
+unset `HwSchMode` value and restarting the guest.
+
+| `WDDM_2_7_CAPS` | Engine IDs in ordinal order (hex) |
+|---|---|
+| `0xb`, default | `1 1a b c a 14 15 21 25 1c 1d e f 10 3b` |
+| `0x9`, `HwSchMode=1` | `1 16 1a b c a 14 15 21 25 17 24 18 1c 1d e f 10 3b` |
+
+With scheduling enabled, only role 1 (ordinal 0) reports `0x000c0001`
+and role `0xc` (ordinal 3) reports `0x00200001`. Those two rows have
+private `+8` and `+0x1c` set to 1, and `+0x14` equal to 12 and 32
+respectively. Every other row, including the first copy engine, has
+zero flags and `0, 0, 4` in those fields. This also holds for all 19
+software rows. The GB202 copy ordinal 4 cannot be used on GB203.
 
 ## Queue reply [A/D]
 

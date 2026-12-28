@@ -324,14 +324,12 @@ pub fn gpfifo_entry(va: u64, bytes: u32) -> Result<(u32, u32), NvStatus> {
     Ok((va as u32, ((bytes << 8) & 0xFFFF_FC00) | (va >> 32) as u32))
 }
 
-/// Which nodes take hardware queues, by their position in the node list
-/// stock reports with the mode on (MEASURED: 17 nodes; bit 0 only on the
-/// 3D node and on the second copy node; the first copy node has flags 0
-/// and its contexts are ordinary ones).
+/// Only the 3D engine and the second copy engine take queues in both
+/// stock captures. Match by role: the ordinal differs between adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Graphics3d,
-    /// The copy node that takes queues (node 4 in stock's list).
+    /// MEASURED: ordinal 4 on GB202, ordinal 3 on GB203.
     QueueCopy,
     Other,
 }

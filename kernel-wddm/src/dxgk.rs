@@ -6338,13 +6338,20 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     } else {
         None
     };
-    let handle = {
+    let (handle, fence_mode) = {
         let _guard = unsafe { (&*(&raw const (*ctx).state_lock)).lock_raise_to_dpc() };
         let wddm_state = unsafe { &mut *(&raw mut (*ctx).wddm_state) };
         let created = if tracked {
-            wddm_state.hwq.create(cw.handle, cw.node_ordinal)
+            wddm_state.hwq.create_with_record(
+                cw.handle,
+                cw.node_ordinal,
+                cw.policy.class,
+                request.as_ref(),
+            )
         } else {
-            wddm_state.create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va)
+            wddm_state
+                .create_hw_queue(cw.handle, arg.hw_queue_progress_fence_gpu_va)
+                .map(|h| (h, nv_win_core::rmapi::monitored_fence_mode(cw.node_ordinal)))
         };
         match created {
             Ok(h) => h,
@@ -6392,7 +6399,7 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         let w = raw.cast::<WddmHwQueueWrapper>();
         (*w).adapter = cw.adapter;
         (*w).handle = handle;
-        (*w).fence_mode = nv_win_core::rmapi::monitored_fence_mode(cw.node_ordinal);
+        (*w).fence_mode = fence_mode;
         (*w).owner = h_context as usize;
         (*w).fence_cpu_va = AtomicU64::new(0);
         (*w).fence_gpu_va = AtomicU64::new(0);
