@@ -179,6 +179,16 @@ impl Reported {
         }
     }
 
+    fn answer_bus_info(&self, entries: &mut [u8]) {
+        for entry in entries.as_chunks_mut::<8>().0 {
+            let index = word(entry, 0) as usize;
+            // Keep the registered guest bus number, as in finish_bus_info.
+            if index < BUS && index != 0x0f {
+                put(entry, 4, self.bus(index));
+            }
+        }
+    }
+
     /// Replaces the `NV2080_CTRL_GR_INFO` values of an `(index, value)` list.
     pub fn answer_gr_info(&self, entries: &mut [u8]) {
         if !self.complete {
@@ -221,14 +231,7 @@ impl Reported {
                     }
                 }
             }
-            cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => {
-                for entry in entries.as_chunks_mut::<8>().0 {
-                    let index = word(entry, 0) as usize;
-                    if index < BUS {
-                        put(entry, 4, self.bus(index));
-                    }
-                }
-            }
+            cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2 => self.answer_bus_info(entries),
             _ => {}
         }
     }
@@ -240,7 +243,7 @@ impl Reported {
         }
         put_list(self.gr.iter().copied(), out, GR_AT);
         put_list((0..FB).map(|i| self.fb(i)), out, FB_AT);
-        put_list((0..BUS).map(|i| self.bus(i)), out, BUS_AT);
+        self.answer_bus_info(&mut out[BUS_AT..BUS_AT + BUS * 8]);
         put(out, 0x24, self.fb(0x0b));
         put(out, 0xfc, self.fb(0x1b) >> 10);
         out[GR_CAPS_AT..GR_CAPS_AT + GR_CAPS].copy_from_slice(&self.gr_caps);

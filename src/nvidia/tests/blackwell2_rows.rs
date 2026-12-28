@@ -214,7 +214,7 @@ fn report_rtx5070ti(reported: &mut Reported, skip: Option<u32>) {
                     (0x1b, 48 << 20),
                 ],
             ),
-            0x2080_1823 => list(&mut reply[4..], &[(0x03, 0x45_7905), (0x18, 9)]),
+            0x2080_1823 => list(&mut reply[4..], &[(0x03, 0x45_7905), (0x0f, 5), (0x18, 9)]),
             other => panic!("{other:#x}"),
         }
         reported.learn(command, &reply);
@@ -249,6 +249,8 @@ fn gb203_reports_the_units_its_firmware_names() {
 
     report_rtx5070ti(&mut server.reported, None);
     assert!(server.reported.finish());
+    server.set_gpu_id(0x0300);
+    server.set_vram_total(16 << 30);
     let out = private(&server, identity);
     for (at, value) in [
         (gr(7), 6),
@@ -264,6 +266,8 @@ fn gb203_reports_the_units_its_firmware_names() {
         (bus(0x00), 3),
         (bus(0x03), 0x45_7905),
         (bus(0x0b), 5),
+        (bus(0x0f), 3),
+        (0xb96c, 4),
         (bus(0x32), 32),
         (0x24, 256),
         (0xfc, 0xc000),

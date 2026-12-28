@@ -619,10 +619,11 @@ impl RmServer {
         // GB202 keeps its captured sizes. Any other chip has no capture: once
         // its firmware has reported the framebuffer length, that is the size.
         if !controls::specs_are_gb202(identity) {
-            self.reported.write_private(out);
             if self.vram_reported {
                 write_reported_vram(identity, self.vram_total, out);
             }
+            // The total supplies fallback FB entries. Learned BAR1 and heap sizes take precedence.
+            self.reported.write_private(out);
             if let Some(words) = self.zcull_info {
                 write_reported_zcull(words, out);
             }
