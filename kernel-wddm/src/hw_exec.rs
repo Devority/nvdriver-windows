@@ -3183,6 +3183,7 @@ impl HwExecManager {
         fence_id: u32,
         tsg_sync: Option<GpSync>,
         staged: u32,
+        announce: bool,
     ) {
         let sib = &mut self.channels[ch_idx].siblings[s];
         if sib.user_ring != 0 {
@@ -3245,7 +3246,6 @@ impl HwExecManager {
         // release as the context's channel does (`NON_STALL_INTERRUPT`):
         // the fence waits for every armed sibling, and a sibling that
         // finishes last would otherwise be seen only at the wait's timeout.
-        let announce = crate::dxgk::intr::on();
         if announce {
             unsafe {
                 ptr::write_volatile(pb_ptr.add(6), 0x2001_0008);
@@ -3283,21 +3283,6 @@ impl HwExecManager {
             TC_KICK_SIBLING
         });
         bar0.write32(NV_VIRTUAL_FUNCTION_DOORBELL_BAR0, sib.work_submit_token);
-    }
-
-    #[inline(never)]
-    #[allow(dead_code)]
-    unsafe fn ring_sibling(
-        &mut self,
-        bar0: &mut MappedBar0,
-        ch_idx: usize,
-        s: usize,
-        entry: u64,
-        fence_id: u32,
-    ) {
-        let arr = [entry];
-        let slice = if entry != 0 { &arr[..] } else { &[][..] };
-        unsafe { self.ring_sibling_slice(bar0, ch_idx, s, slice, fence_id, None, 0) };
     }
 
     /// Read the scheduled channel under gsp_lock. Slot identity and
@@ -4424,6 +4409,7 @@ impl HwExecManager {
         fence_id: u32,
         engine_ordinal: u32,
         fast_spin_us: u64,
+        announce: bool,
     ) -> bool {
         // The legacy path carries at most one entry and no subcontext
         // table: its channel follows from the pushbuffer ring it lies in.
@@ -4444,6 +4430,7 @@ impl HwExecManager {
                 engine_ordinal,
                 fast_spin_us,
                 routes.as_ref(),
+                announce,
             )
         }
     }
@@ -4494,6 +4481,7 @@ impl HwExecManager {
         engine_ordinal: u32,
         fast_spin_us: u64,
         routes: Option<&[u16; INLINE_ROUTES]>,
+        announce: bool,
     ) -> bool {
         if self.channels[ch_idx].primary_bound() {
             return false;
@@ -4593,7 +4581,9 @@ impl HwExecManager {
                     continue;
                 }
                 self.channels[ch_idx].siblings[s].arm_fence(fence_id);
-                unsafe { self.ring_sibling_slice(bar0, ch_idx, s, part, fence_id, None, 0) };
+                unsafe {
+                    self.ring_sibling_slice(bar0, ch_idx, s, part, fence_id, None, 0, announce)
+                };
             }
         }
 
@@ -5505,6 +5495,7 @@ impl HwExecManager {
         lane: usize,
         fence_id: u32,
         engine_ordinal: u32,
+        announce: bool,
         begin_issue: impl FnOnce() -> bool,
     ) -> Option<bool> {
         if self.channels[ch_idx].primary_bound() {
@@ -5571,7 +5562,16 @@ impl HwExecManager {
                 any_sib_rang = true;
                 self.channels[ch_idx].siblings[sib_idx].arm_fence(fence_id);
                 unsafe {
-                    self.ring_sibling_slice(bar0, ch_idx, sib_idx, &[], fence_id, acquire, sc)
+                    self.ring_sibling_slice(
+                        bar0,
+                        ch_idx,
+                        sib_idx,
+                        &[],
+                        fence_id,
+                        acquire,
+                        sc,
+                        announce,
+                    )
                 };
             }
         }
@@ -5699,6 +5699,7 @@ impl HwExecManager {
                     engine_ordinal,
                     0,
                     routes.filter(|_| !indexed),
+                    announce,
                 )
             }
         };
@@ -5706,7 +5707,16 @@ impl HwExecManager {
         // its UMD list at final commit, then track its own WFI completion.
         if sync.is_some() {
             unsafe {
-                self.ring_sibling_slice(bar0, ch_idx, GP_PRODUCER, prefix, fence_id, None, 0)
+                self.ring_sibling_slice(
+                    bar0,
+                    ch_idx,
+                    GP_PRODUCER,
+                    prefix,
+                    fence_id,
+                    None,
+                    0,
+                    announce,
+                )
             };
         }
         if any_sib_rang && prim_done {

@@ -7690,7 +7690,17 @@ unsafe extern "system" fn dxgk_ddi_submit_command(
                 return NtStatus::SUCCESS.raw();
             }
             crate::hw_exec::flush_for_submit_gb202(&mut ctx.bar0_map);
-            Some(unsafe { hw.submit_async(&mut ctx.bar0_map, ch_idx, &[gp], fence_id, eng_ord, 0) })
+            Some(unsafe {
+                hw.submit_async(
+                    &mut ctx.bar0_map,
+                    ch_idx,
+                    &[gp],
+                    fence_id,
+                    eng_ord,
+                    0,
+                    ctx.gsp_lock.intr.wants_interrupts(),
+                )
+            })
         } else {
             None
         }
@@ -8812,6 +8822,7 @@ unsafe fn service_deferred_submissions_ex(
                                         item.fence_id,
                                         item.eng_ord,
                                         0,
+                                        ctx.gsp_lock.intr.wants_interrupts(),
                                     )
                                 })
                             } else {
@@ -8831,6 +8842,7 @@ unsafe fn service_deferred_submissions_ex(
                                         item.lane as usize,
                                         item.fence_id,
                                         item.eng_ord,
+                                        ctx.gsp_lock.intr.wants_interrupts(),
                                         || {
                                             issue_record(
                                                 &ctx.state_lock,
