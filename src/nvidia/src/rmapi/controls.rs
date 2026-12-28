@@ -829,6 +829,20 @@ pub(super) fn specs_are_gb202(identity: Option<ProbedIdentity>) -> bool {
     identity.is_none_or(|id| id.boot_id.chip_id == 0x1b2)
 }
 
+/// Memory bandwidth from the captured RTX 5090 row, in bytes per second.
+pub fn qai_captured_memory_bandwidth(identity: Option<ProbedIdentity>, pci_device_id: u16) -> u64 {
+    let pci = if pci_device_id != 0 {
+        pci_device_id
+    } else {
+        identity.map_or(0x2b85, |id| id.pci_device_id)
+    };
+    if pci == 0x2b85 {
+        1_792_000_000_000
+    } else {
+        0
+    }
+}
+
 #[inline(never)]
 fn handle_mc_arch_info(identity: Option<ProbedIdentity>, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
@@ -1298,6 +1312,7 @@ pub fn finish_bus_info(status: NvStatus, gpu_id: u32, params: &mut [u8]) -> NvSt
 // at 0x14041d0a0 and 0x1404140bb reject zero and out-of-capacity counts.
 #[inline(never)]
 pub(super) fn indexed_gb202(
+    identity: Option<ProbedIdentity>,
     cmd_id: u32,
     gpu_id: u32,
     params: &mut [u8],
@@ -1320,7 +1335,7 @@ pub(super) fn indexed_gb202(
                 wr32(entry, 4, 0);
                 return NvStatus::INVALID_ARGUMENT;
             }
-            super::capabilities::bus_entry(index, gpu_id)
+            super::capabilities::bus_entry_for_chip(index, identity, gpu_id)
         } else {
             if index >= 69 {
                 return NvStatus::NOT_SUPPORTED;
@@ -1333,7 +1348,12 @@ pub(super) fn indexed_gb202(
                     Err(status) => return status,
                 }
             } else {
-                super::capabilities::fb_entry(index, super::capabilities::GB202_RAM_KIB)
+                let ram_kib = if specs_are_gb202(identity) {
+                    super::capabilities::GB202_RAM_KIB
+                } else {
+                    chip_specs(identity).vram_mb.saturating_mul(1024)
+                };
+                super::capabilities::fb_entry_for_chip(index, identity, ram_kib)
             }
         };
         wr32(entry, 4, value);
@@ -1517,7 +1537,7 @@ pub(super) fn dispatch_registered(
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 | cmd::NV2080_CTRL_CMD_BUS_GET_INFO_V2
             if super::capabilities::gb202(identity) =>
         {
-            indexed_gb202(control_cmd, gpu_id, params, None)
+            indexed_gb202(identity, control_cmd, gpu_id, params, None)
         }
         cmd::NV2080_CTRL_CMD_FB_GET_INFO_V2 => handle_fb_info_v2(&specs, params),
         cmd::NV2080_CTRL_CMD_MC_GET_ARCH_INFO => handle_mc_arch_info(identity, params),
@@ -1878,6 +1898,22 @@ mod tests {
             pci_device_id,
             pci_subsys_id: 0,
         }
+    }
+
+    #[test]
+    fn captured_bandwidth_requires_a_known_5090_or_default_profile() {
+        let gb202 = identity(ArchFamily::Blackwell2, 0x1b2 << 20, 0, None);
+        let mut rtx5090 = gb202;
+        rtx5090.pci_device_id = 0x2b85;
+        let mut rtx5090d = gb202;
+        rtx5090d.pci_device_id = 0x2b87;
+        let captured = 1_792_000_000_000;
+        assert_eq!(qai_captured_memory_bandwidth(Some(gb202), 0), 0);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090d), 0), 0);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090), 0), captured);
+        assert_eq!(qai_captured_memory_bandwidth(Some(gb202), 0x2b85), captured);
+        assert_eq!(qai_captured_memory_bandwidth(Some(rtx5090), 0x2b87), 0);
+        assert_eq!(qai_captured_memory_bandwidth(None, 0), captured);
     }
 
     #[test]

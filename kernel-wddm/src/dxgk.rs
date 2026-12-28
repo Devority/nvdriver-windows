@@ -194,7 +194,8 @@ pub struct DxgkDeviceInfo {
 #[derive(Clone, Copy)]
 pub struct DxgkArgCbNotifyInterruptData {
     /// `DXGK_INTERRUPT_TYPE`: 1 = `DMA_COMPLETED`, 9 = `DMA_PAGE_FAULTED`
-    /// (see `faulted_packet` for that arm), 11 = `MONITORED_FENCE_SIGNALED`.
+    /// (see `faulted_packet` for that arm), 11 = `MONITORED_FENCE_SIGNALED`,
+    /// 15 = `SCHEDULING_LOG_INTERRUPT`.
     pub interrupt_type: u32,
     pub _pad0: u32,
     pub submission_fence_id: u32,
@@ -206,6 +207,24 @@ pub struct DxgkArgCbNotifyInterruptData {
     pub payload_tail: [u64; 6],
     pub flags: u32,
     pub _pad2: u32,
+}
+
+#[cfg(test)]
+impl DxgkArgCbNotifyInterruptData {
+    /// SchedulingLogInterrupt's node and engine occupy the first two union words.
+    fn scheduling_log(node: u32, engine: u32) -> Self {
+        Self {
+            interrupt_type: 15,
+            _pad0: 0,
+            submission_fence_id: node,
+            node_ordinal: engine,
+            engine_ordinal: 0,
+            _pad1: 0,
+            payload_tail: [0; 6],
+            flags: 0,
+            _pad2: 0,
+        }
+    }
 }
 
 const _: () = {
@@ -516,6 +535,8 @@ pub struct WddmAdapterContext {
     preemption_caps: scheduler::capabilities::Capabilities,
     pub bar1_pa: u64,
     pub bar1_size: u64,
+    /// Video memory GSP-RM reported at this start; 0 before that.
+    pub fb_bytes: u64,
     // Reserved under state_lock across physical and virtual submission.
     gp_sequences: [u32; GP_LANES],
     // Nonpaged. Its all-zero representation denotes no outstanding builds.
@@ -2207,6 +2228,7 @@ unsafe extern "system" fn dxgk_ddi_add_device(
         c.resources = DeviceResources::empty();
         c.bar1_pa = 0;
         c.bar1_size = 0;
+        c.fb_bytes = 0;
         // Queue and per-engine records are zero-valid in the cleared pool.
         c.d3d_q_head = AtomicU32::new(0);
         c.d3d_q_tail = AtomicU32::new(0);
@@ -2287,6 +2309,7 @@ unsafe fn release_device_info(ctx: &mut WddmAdapterContext) {
     }
     ctx.bar1_pa = 0;
     ctx.bar1_size = 0;
+    ctx.fb_bytes = 0;
 }
 
 /// Fresh GB202 device. 140680460 takes the low revision byte and
@@ -2439,7 +2462,9 @@ unsafe fn admit_start(
     for records in &mut ctx.tracking {
         records.clear();
     }
-    ctx.gp_sequences.fill(0);
+    for seq in &mut ctx.gp_sequences {
+        *seq = core::hint::black_box(0);
+    }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     ctx.gsp_lock.word.store(0, Ordering::Release);
@@ -2929,25 +2954,17 @@ unsafe fn start_runtime(
         let gsp = unsafe { &mut *ctx.gsp_session };
         if gsp.ready && gsp.static_info.fb_length != 0 {
             ctx.rm_server.set_vram_total(gsp.static_info.fb_length);
+            ctx.fb_bytes = gsp.static_info.fb_length;
         }
         // PASSIVE_LEVEL, after the internal subdevice has been negotiated
         // and before publishing this adapter to the admin interface.
         if gsp.ready && identity.gsp_abi == nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620 {
             uuid = gsp.ordinary_uuid();
             let mut last_cmd = 0;
-            let status = ctx.rm_server.engines.discover(|cmd, p| {
+            let status = ctx.rm_server.engines.discover_for_wddm(|cmd, p| {
                 last_cmd = cmd;
                 gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
             });
-            // 14196B4F0, 14196CA50. Query the GR0 relationships once,
-            // after CE class filtering. Preserve the per-association
-            // status for local 906F0101 and reuse the WDDM selection in
-            // channel construction. Both belong to this adapter attach.
-            if identity.boot_id.chip_id == 0x1b2 && status == nv_win_abi::NvStatus::OK {
-                ctx.rm_server.engines.discover_associations(|cmd, p| {
-                    gsp.forward_rm_control_live(&mut ctx.bar0_map, cmd, p)
-                });
-            }
             // GB202's ZCULL slot in the private reply is the stock capture. Any
             // other chip has none: ask its firmware, as stock does for the slot
             // (NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, ten dwords). A refusal leaves
@@ -2966,6 +2983,9 @@ unsafe fn start_runtime(
                         klog::record(b"ZcullQry", u64::from(refused.0), 0, 0, 0);
                     }
                 }
+                if identity.boot_id.chip_id == 0x1b3 {
+                    learn_reported(&mut ctx.rm_server.reported, gsp, &mut ctx.bar0_map);
+                }
             }
             gsp.r620_engines = Some(ctx.rm_server.engines);
             if intr::on() {
@@ -2983,20 +3003,30 @@ unsafe fn start_runtime(
             if status != nv_win_abi::NvStatus::OK {
                 klog::record(b"EngQuery", u64::from(status.0), u64::from(last_cmd), 0, 0);
             }
-            // The BAR1 bind registers are derived for GB202 only
-            // (621.47 140a384e0). A failed bind leaves the local
-            // segment without CPU access.
-            let scratch = crate::hw_exec::BAR1_PROBE_FB;
-            let tables = crate::hw_exec::KMD_BAR1_FB_BASE;
+            // The BAR1 bind registers are derived for GB202
+            // (621.47 140a384e0). GB203 has them in the same place
+            // (AcidSecs, RTX PRO 4000 Blackwell), and `Bar1::start`
+            // refuses a card whose bound block does not match. A failed
+            // bind leaves the local segment without CPU access.
+            let fb_bytes = gsp.static_info.fb_length;
+            let (scratch, _) = crate::hw_exec::own_window(
+                crate::hw_exec::BAR1_PROBE_FB,
+                crate::hw_exec::BAR1_PROBE_FB + 0x2_0000,
+                fb_bytes,
+            );
+            let (tables, tables_end) = crate::hw_exec::own_window(
+                crate::hw_exec::KMD_BAR1_FB_BASE,
+                crate::hw_exec::KMD_BAR1_FB_END,
+                fb_bytes,
+            );
             // The tables are installed on every start. `Trial\Bar1` = 0
             // leaves BAR1 as the firmware left it, for diagnosis.
             let bind = unsafe { driver_settings::trial_dword("Bar1") } != Some(0);
             let (pa, size) = (ctx.bar1_pa, ctx.bar1_size);
-            let fits = crate::bar1::Bar1::table_bytes(tables, size).is_some_and(|bytes| {
-                tables + bytes <= crate::hw_exec::KMD_BAR1_FB_END.min(gsp.static_info.fb_length)
-            });
+            let fits = crate::bar1::Bar1::table_bytes(tables, size)
+                .is_some_and(|bytes| tables + bytes <= tables_end);
             if bind
-                && identity.boot_id.chip_id == 0x1b2
+                && matches!(identity.boot_id.chip_id, 0x1b2 | 0x1b3)
                 && fits
                 && scratch + 0x2_0000 <= gsp.static_info.fb_length
             {
@@ -3041,6 +3071,41 @@ unsafe fn start_runtime(
         ctx.model.adapter(),
     );
     NtStatus::SUCCESS.raw()
+}
+
+/// Asks the firmware for the shader, memory and bus words of this board. A
+/// refusal is logged, and then none of the replies is used. PASSIVE_LEVEL,
+/// StartDevice owns the session.
+#[inline(never)]
+fn learn_reported(
+    reported: &mut nv_win_core::rmapi::reported::Reported,
+    gsp: &mut GspRuntimeSession,
+    bar: &mut MappedBar0,
+) {
+    use nv_win_core::rmapi::reported::{Reported, REQUESTS};
+    reported.forget();
+    for (cmd, size) in REQUESTS {
+        let raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, size, NVWIN_POOL_TAG) };
+        if raw.is_null() {
+            return;
+        }
+        // SAFETY: a fresh allocation of `size` zeroed bytes, freed below.
+        let params = unsafe { core::slice::from_raw_parts_mut(raw.cast::<u8>(), size) };
+        Reported::prepare(cmd, params);
+        let status = match gsp.forward_rm_control_live(bar, cmd, params) {
+            Ok(status) | Err(status) => status,
+        };
+        if status == nv_win_abi::NvStatus::OK {
+            reported.learn(cmd, params);
+        }
+        unsafe { ExFreePoolWithTag(raw, NVWIN_POOL_TAG) };
+        if status != nv_win_abi::NvStatus::OK {
+            klog::record(b"BoardQry", u64::from(status.0), u64::from(cmd), 0, 0);
+            return;
+        }
+    }
+    let used = reported.finish();
+    klog::record(b"BoardRep", u64::from(used), 0, 0, 0);
 }
 
 /// Asks GSP-RM which engine each non-stall vector belongs to. Without a
@@ -3229,7 +3294,9 @@ unsafe fn stop_runtime_for(ctx_ptr: *mut WddmAdapterContext, kind: StopKind) -> 
     for records in &mut ctx.tracking {
         records.clear();
     }
-    ctx.gp_sequences.fill(0);
+    for seq in &mut ctx.gp_sequences {
+        *seq = core::hint::black_box(0);
+    }
     ctx.d3d_q_head.store(0, Ordering::Release);
     ctx.d3d_q_tail.store(0, Ordering::Release);
     if !ctx.hw_exec.is_null() {
@@ -3875,7 +3942,7 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         }
         let aperture =
             coherent_aperture_bytes(ctx.adapter.identity, ctx.rm_server.system_memory_bytes);
-        let bar = ctx.adapter.bar1;
+        let span = segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes);
         // 621.47 1419c0da0: the local segment is not `CpuVisible`; the CPU
         // reaches it through the host aperture, a range of BAR1 that
         // `DxgkDdiMapCpuHostAperture` fills. Without a bound BAR1 the
@@ -3884,9 +3951,9 @@ unsafe fn query_segments(ctx: &WddmAdapterContext, q: &mut DxgkArgQueryAdapterIn
         for i in 0..segments::COUNT {
             let d = unsafe { core::slice::from_raw_parts_mut(ptr.add(i as usize * stride), len) };
             let result = if modern {
-                fill_segment_descriptor4(i, host, bar.size, aperture, d)
+                fill_segment_descriptor4(i, host, span, aperture, d)
             } else {
-                fill_legacy_segment(i, bar.size, aperture, q.r#type == 5, d)
+                fill_legacy_segment(i, span, aperture, q.r#type == 5, d)
             };
             if let Err(status) = result {
                 return NtStatus::from_nv_status(status).raw();
@@ -3929,7 +3996,7 @@ unsafe fn live_clocks_khz(ctx: &WddmAdapterContext) -> Option<(u32, u32, u32)> {
         return None;
     }
     let vslice = unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
-    vslice.fill(0);
+    nv_win_core::le::idx::zero(vslice);
     vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
     let status = {
         let _gsp_guard = GspLockGuard::acquire(&ctx.gsp_lock);
@@ -4166,7 +4233,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                     )
                 };
                 // Zeroed DXGK_COLORIMETRY signals "no EDID colorimetry overrides".
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4247,9 +4314,13 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // DXGK_ADAPTER_PERFDATACAPS (d3dkmdt.h, 0x1c B)
-                out[0x00..0x08].copy_from_slice(&1_792_000_000_000u64.to_le_bytes());
+                let bandwidth = nv_win_core::rmapi::controls::qai_captured_memory_bandwidth(
+                    ctx.adapter.identity,
+                    ctx.adapter.pci_device_id,
+                );
+                out[0x00..0x08].copy_from_slice(&bandwidth.to_le_bytes());
                 out[0x08..0x10].copy_from_slice(&64_000_000_000u64.to_le_bytes());
                 out[0x10..0x14].copy_from_slice(&3200u32.to_le_bytes());
                 out[0x14..0x18].copy_from_slice(&900u32.to_le_bytes());
@@ -4267,7 +4338,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // DXGK_GPUVERSION: BiosVersion[32] (UTF-16LE @ +0x00), GpuArchitecture[32] (@ +0x40).
                 // Use the live PROM BIT BIOSDATA revision when probed (#236); fall back to the
                 // captured GB202 string or placeholder when PROM is unavailable.
@@ -4313,7 +4384,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             } else {
                 let out =
                     unsafe { core::slice::from_raw_parts_mut(q.output_data.cast::<u8>(), 0x150) };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4340,7 +4411,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // Stock 0x141955e90: zero unusable memory ranges.
                 NtStatus::SUCCESS.raw()
             }
@@ -4361,7 +4432,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4386,7 +4457,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4458,7 +4529,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4481,7 +4552,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 // Stock 0x141952cfc: MonitoredValueStride = 8 bytes.
                 out[0..4].copy_from_slice(&8u32.to_le_bytes());
                 NtStatus::SUCCESS.raw()
@@ -4511,7 +4582,7 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
                         q.output_data_size as usize,
                     )
                 };
-                out.fill(0);
+                nv_win_core::le::idx::zero(out);
                 NtStatus::SUCCESS.raw()
             }
         }
@@ -4527,27 +4598,21 @@ unsafe extern "system" fn dxgk_ddi_query_adapter_info(
             0,
         );
     }
-    if q.r#type != 24 && q.r#type != 25 {
-        let _ = (
-            b"QAI",
-            u64::from(q.r#type),
-            u64::from(q.input_data_size),
-            u64::from(q.output_data_size),
-            u64::from(status as u32),
-        );
-    }
+    // A synchronous KD print on every successful sensor query can stall rendering.
     #[cfg(not(test))]
-    unsafe {
-        DbgPrintEx(
-            DPFLTR_IHVVIDEO_ID,
-            DPFLTR_ERROR_LEVEL,
-            c"[nvdriver_wddm] QueryAdapterInfo(type=%u, out=%u) -> 0x%08x\n"
-                .as_ptr()
-                .cast(),
-            q.r#type,
-            q.output_data_size,
-            status as u32,
-        );
+    if status != 0 {
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] QueryAdapterInfo(type=%u, out=%u) -> 0x%08x\n"
+                    .as_ptr()
+                    .cast(),
+                q.r#type,
+                q.output_data_size,
+                status as u32,
+            );
+        }
     }
     status
 }
@@ -4805,7 +4870,7 @@ unsafe fn create_allocation_record(
     );
     if !placement.fits(
         input.size,
-        segments::local_bytes(ctx.adapter.bar1.size),
+        segments::local_bytes(segments::local_span(ctx.adapter.bar1.size, ctx.fb_bytes)),
         segments::aperture_bytes(aperture),
     ) {
         return Err(NtStatus::NO_MEMORY);
@@ -6105,7 +6170,10 @@ unsafe extern "system" fn dxgk_ddi_map_cpu_host_aperture(
     // SAFETY: Dxgkrnl keeps the context alive across the call.
     let bar1 = unsafe { &mut *(&raw mut (*ctx).bar1) };
     let mut bar0 = unsafe { crate::pci::RawBar0::of(&raw const (*ctx).bar0_map) };
-    let limit = segments::local_bytes(unsafe { (&raw const (*ctx).adapter.bar1.size).read() });
+    let limit = segments::local_bytes(segments::local_span(
+        unsafe { (&raw const (*ctx).adapter.bar1.size).read() },
+        unsafe { (&raw const (*ctx).fb_bytes).read() },
+    ));
     let mut bytes = 0u64;
     let mut ok = true;
     for run in map_runs(aperture, segment) {
@@ -9112,6 +9180,80 @@ unsafe fn dxgk_try_caps_v1(ctx_ptr: *mut WddmAdapterContext, buf: &mut [u8]) -> 
     None
 }
 
+/// Dispatches pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`) at
+/// `PASSIVE_LEVEL` for both `RM_CONTROL_INLINE` (`0x0500_002b`) and `RM_CONTROL`
+/// (`0x0500_0024`) escapes (`#268`).
+///
+/// Kept `#[inline(never)]` so `dxgk_ddi_escape`'s stack frame does not grow.
+#[inline(never)]
+unsafe fn dxgk_try_i2c_transaction(
+    ctx_ptr: *mut WddmAdapterContext,
+    buf: &mut [u8],
+) -> Option<i32> {
+    use nv_win_core::gpu::hwmon_12vhpwr as i2c;
+    if buf.len() < 0x44
+        || u32::from_le_bytes(buf[0..4].try_into().unwrap()) != nv_win_abi::wddm::NVL_ESC_SIGNATURE
+    {
+        return None;
+    }
+    let eid = u32::from_le_bytes(buf[0x10..0x14].try_into().unwrap());
+    let cmd = u32::from_le_bytes(buf[0x38..0x3c].try_into().unwrap());
+    if cmd != i2c::CMD_I2C_TRANSACTION {
+        return None;
+    }
+    let h_client = u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap());
+    let h_object = u32::from_le_bytes(buf[0x34..0x38].try_into().unwrap());
+    if eid == 0x0500_002b {
+        let psize = u32::from_le_bytes(buf[0x3c..0x40].try_into().unwrap()) as usize;
+        let params_opt = if psize == i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES
+            && 0x44usize.saturating_add(psize) <= buf.len()
+        {
+            Some(&buf[0x44..0x44 + psize])
+        } else {
+            Some(&[][..])
+        };
+        let rm_st = unsafe {
+            crate::admin::admin_i2c_transaction_buffer_rw(
+                ctx_ptr,
+                h_client,
+                h_object,
+                params_opt,
+                |va, dst| crate::nt::copy_from_user(va, dst),
+                |va, src| crate::nt::copy_to_user(va, src),
+            )
+        };
+        buf[0x40..0x44].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    if eid == 0x0500_0024 && buf.len() >= 0x50 {
+        let params_uptr = u64::from_le_bytes(buf[0x40..0x48].try_into().unwrap());
+        let psize = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap()) as usize;
+        let mut pbuf = [0u8; i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES];
+        let params_opt = if psize != i2c::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES {
+            Some(&[][..])
+        } else if unsafe { crate::nt::copy_from_user(params_uptr, &mut pbuf) } {
+            Some(&pbuf[..])
+        } else {
+            None
+        };
+        let rm_st = unsafe {
+            crate::admin::admin_i2c_transaction_buffer_rw(
+                ctx_ptr,
+                h_client,
+                h_object,
+                params_opt,
+                |va, dst| crate::nt::copy_from_user(va, dst),
+                |va, src| crate::nt::copy_to_user(va, src),
+            )
+        };
+        buf[0x4c..0x50].copy_from_slice(&rm_st.0.to_le_bytes());
+        buf[0x2c..0x30].copy_from_slice(&0u32.to_le_bytes());
+        return Some(NtStatus::SUCCESS.raw());
+    }
+    None
+}
+
 unsafe extern "system" fn dxgk_ddi_escape(
     miniport_device_context: Pvoid,
     escape: *const DxgkArgEscape,
@@ -9244,7 +9386,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 unsafe {
                     core::ptr::copy_nonoverlapping(gr_uptr as *const u8, eslice.as_mut_ptr(), bytes)
                 };
-                nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+                {
+                    let _state_guard =
+                        unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+                    unsafe { &*(&raw const (*ctx_ptr).rm_server) }.fill_gr_info(identity, eslice);
+                }
                 unsafe {
                     core::ptr::copy_nonoverlapping(eslice.as_ptr(), gr_uptr as *mut u8, bytes)
                 };
@@ -9315,6 +9461,11 @@ unsafe extern "system" fn dxgk_ddi_escape(
     if let Some(nt) = unsafe { dxgk_try_caps_v1(ctx_ptr, buf) } {
         return nt;
     }
+    // Handle pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, 0x60 B)
+    // via FINN serialization at PASSIVE_LEVEL before raising to DISPATCH_LEVEL (#268).
+    if let Some(nt) = unsafe { dxgk_try_i2c_transaction(ctx_ptr, buf) } {
+        return nt;
+    }
     // Handle pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`) and
     // `NV2080_CTRL_CMD_CLK_GET_INFO` (`0x2080_1002`) at PASSIVE_LEVEL for D3DKMTEscape callers
     // (such as `nvml.dll` / `nvidia-smi` / `nvcuda64.dll`).
@@ -9362,7 +9513,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 if !vp.is_null() {
                     let vslice =
                         unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), BUS_V2_SIZE) };
-                    vslice.fill(0);
+                    nv_win_core::le::idx::zero(vslice);
                     vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -9433,7 +9584,7 @@ unsafe extern "system" fn dxgk_ddi_escape(
                 if !vp.is_null() {
                     let vslice =
                         unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
-                    vslice.fill(0);
+                    nv_win_core::le::idx::zero(vslice);
                     vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
                     let rm_st = {
                         let _gsp_guard =
@@ -10539,7 +10690,7 @@ unsafe extern "system" fn dxgk_ddi_query_connection_change(
 ) -> NtStatusRaw {
     if !args.is_null() {
         let out = unsafe { core::slice::from_raw_parts_mut(args.cast::<u8>(), 24) };
-        out.fill(0);
+        nv_win_core::le::idx::zero(out);
     }
     NtStatus::SUCCESS.raw()
 }

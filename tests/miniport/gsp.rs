@@ -3023,8 +3023,10 @@ fn global_gr_pages_fit_the_reported_framebuffer_or_use_coherent_dma() {
     // The host gives DMA physical address 0x1000, aligned up to 64 KiB.
     for (length, first) in [
         (0, 0x10695),
-        (16 << 30, 0x10695),
-        (GR_RESERVE - 1, 0x10695),
+        // A smaller board keeps them at its own top, not in system memory.
+        // 15736 MiB of 16 GiB, 30008 MiB of the last size below the reserve.
+        (16 << 30, 0x3_d780_0691),
+        (GR_RESERVE - 1, 0x7_5380_0691),
         (END - 1, 0x10695),
         (END, GR_RESERVE | 0x691),
         (32 << 30, GR_RESERVE | 0x691),
@@ -6452,6 +6454,653 @@ fn disp_common_0073_lazy_alloc_reuse_refusal_and_unresolved_paths() {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert_eq!(s.rpc_seq, 0);
+    }
+}
+
+#[test]
+fn zbc_clear_9096_lazy_alloc_reuse_refusal_and_unresolved_paths() {
+    use nv_win_abi::wddm::{
+        esc_id, NvlEscapeHeader, RmControlInlineHeader, NVL_ESC_CLIENT_SIGNATURE,
+        NVL_ESC_HEADER_BYTES, NVL_ESC_SIGNATURE, NVL_ESC_STATUS_SUCCESS, NVL_ESC_VERSION_1_2,
+    };
+    use nv_win_abi::Wire;
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            class: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+        let hdr = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status,
+            params_size: 0,
+        };
+        hdr.encode(&[], &mut body).unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_ctrl_reply = |f: &mut Fixture,
+                           slot: u32,
+                           seq: u32,
+                           client: u32,
+                           object: u32,
+                           cmd: u32,
+                           status: u32,
+                           params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        for (i, v) in [
+            client,
+            object,
+            cmd,
+            status,
+            params.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(params);
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    // 1. First 0x9096_0106 lazily allocates GF100_ZBC_CLEAR (0x9096) under
+    //    (internal_client, internal_subdevice) with 0-byte params and forwards the control;
+    //    second 0x9096_0107 reuses the cached handle with zero extra ALLOC RPCs.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let mut size_out = [0u8; 12];
+        size_out[0..4].copy_from_slice(&1u32.to_le_bytes());
+        size_out[4..8].copy_from_slice(&30u32.to_le_bytes());
+        size_out[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let mut entry_out = [0u8; 56];
+        entry_out[40..44].copy_from_slice(&1u32.to_le_bytes());
+        entry_out[44..48].copy_from_slice(&7u32.to_le_bytes());
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            0x9096_0106,
+            0,
+            &size_out,
+        );
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            0x9096_0107,
+            0,
+            &entry_out,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 3);
+
+        let mut p1 = [0u8; 12];
+        p1[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p1),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(
+            s.internal_zbc_clear,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE
+        );
+        assert_eq!(u32::from_le_bytes(p1[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(p1[4..8].try_into().unwrap()), 30);
+        assert_eq!(s.rpc_seq, 2);
+
+        let mut p2 = [0u8; 56];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0107, &mut p2),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(u32::from_le_bytes(p2[44..48].try_into().unwrap()), 7);
+        assert_eq!(
+            s.rpc_seq, 3,
+            "second 0x9096 control must reuse cached internal_zbc_clear without re-allocating"
+        );
+
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off0 = s.queues.cmdq_entry(0) as usize;
+        let (_, rpc0, body0) =
+            unpack_message_620(&mem[off0..off0 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc0.function, func::GSP_RM_ALLOC);
+        let (alloc_req, alloc_params) = RmAllocHeader::decode(body0).unwrap();
+        assert_eq!(alloc_req.client, 0xc1d0_0001);
+        assert_eq!(alloc_req.parent, 0x2080_0001);
+        assert_eq!(
+            alloc_req.object,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE
+        );
+        assert_eq!(alloc_req.class, GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS);
+        assert!(alloc_params.is_empty());
+
+        let off1 = s.queues.cmdq_entry(1) as usize;
+        let (_, rpc1, body1) =
+            unpack_message_620(&mem[off1..off1 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc1.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body1[4..8].try_into().unwrap()),
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE
+        );
+        assert_eq!(
+            u32::from_le_bytes(body1[8..12].try_into().unwrap()),
+            0x9096_0106
+        );
+    }
+
+    // 2. GSP-RM refusal of GF100_ZBC_CLEAR returns Ok(NOT_SUPPORTED) without caching
+    //    the handle or sending the control RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.internal_zbc_clear, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Unresolved allocation (mismatched reply tuple -> INVALID_DATA) blocks subsequent
+    //    allocation attempts on the same firmware session with NV_ERR_INVALID_STATE (0x40).
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            0xdead_9096,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert_eq!(s.internal_zbc_clear, 0);
+        assert_eq!(s.rpc_seq, 1);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(
+            s.rpc_seq, 1,
+            "unresolved 0x9096 fixed handle must not issue a second alloc"
+        );
+    }
+
+    // 4. Oversized control params or missing internal_subdevice fail before issuing any RPC.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0;
+
+        let mut p = [0u8; 12];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut p),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        s.internal_subdevice = 0x2080_0001;
+        let mut huge = std::vec![0u8; s.wire_buf.len()];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, 0x9096_0106, &mut huge),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(s.rpc_seq, 0);
+    }
+
+    // 5. End-to-end OpenGL RM_CONTROL_INLINE escape with kernel-issued handles
+    //    (0xff02_0010, 0xff1f_e002) and 0x9096_0106 (#297) forwards live to GSP-RM.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        let mut size_out = [0u8; 12];
+        size_out[0..4].copy_from_slice(&1u32.to_le_bytes());
+        size_out[4..8].copy_from_slice(&2u32.to_le_bytes());
+        size_out[8..12].copy_from_slice(&2u32.to_le_bytes());
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_ZBC_CLEAR_HANDLE,
+            0x9096_0106,
+            0,
+            &size_out,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+
+        const ESC_LEN: usize = NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 12;
+        let mut esc = [0u8; ESC_LEN];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: NVL_ESC_VERSION_1_2,
+            size: ESC_LEN as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_CONTROL_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        RmControlInlineHeader {
+            h_client: 0xff02_0010,
+            h_object: 0xff1f_e002,
+            cmd: 0x9096_0106,
+            params_size: 12,
+            status: 0x1234_5678,
+        }
+        .encode(&mut esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE])
+        .unwrap();
+        esc[NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE + 8..ESC_LEN]
+            .copy_from_slice(&2u32.to_le_bytes());
+
+        let mut srv = std::boxed::Box::new(nv_win_core::rmapi::RmServer::new());
+        assert_eq!(
+            unsafe { s.dispatch_escape(&mut f.bar, &mut srv, None, &mut esc) },
+            Ok(ESC_LEN)
+        );
+        assert_eq!(
+            u32::from_le_bytes(esc[0x2c..0x30].try_into().unwrap()),
+            NVL_ESC_STATUS_SUCCESS
+        );
+        let reply_hdr = RmControlInlineHeader::decode(
+            &esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE],
+        )
+        .unwrap();
+        assert_eq!(reply_hdr.status, NvStatus::OK.0);
+        let reply_params = &esc[NVL_ESC_HEADER_BYTES + RmControlInlineHeader::SIZE..ESC_LEN];
+        assert_eq!(
+            u32::from_le_bytes(reply_params[0..4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply_params[4..8].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(reply_params[8..12].try_into().unwrap()),
+            2
+        );
+        assert_eq!(s.rpc_seq, 2);
+    }
+}
+
+#[test]
+fn nv40_i2c_402c_lazy_alloc_reuse_refusal_unresolved_and_finn_0105_paths() {
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, RmAllocHeader, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+    };
+    use nv_win_core::gpu::hwmon_12vhpwr as i2c;
+
+    let push_alloc_reply = |f: &mut Fixture,
+                            slot: u32,
+                            seq: u32,
+                            client: u32,
+                            parent: u32,
+                            object: u32,
+                            class: u32,
+                            status: u32| {
+        let mut body = [0u8; RM_ALLOC_HEADER_BYTES];
+        RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status,
+            params_size: 0,
+        }
+        .encode(&[], &mut body)
+        .unwrap();
+        let mut rpc = RpcHeader::request(func::GSP_RM_ALLOC, body.len() as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    let push_ctrl_reply = |f: &mut Fixture,
+                           slot: u32,
+                           seq: u32,
+                           client: u32,
+                           object: u32,
+                           cmd: u32,
+                           status: u32,
+                           flags: u32,
+                           params: &[u8]| {
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        let mut body = std::vec![0u8; total];
+        for (i, v) in [
+            client,
+            object,
+            cmd,
+            status,
+            params.len() as u32,
+            flags,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        body[RM_CONTROL_HEADER_BYTES..].copy_from_slice(params);
+        let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, total as u32, seq, 0);
+        rpc.rpc_result = 0;
+        let mut page = [0u8; MSG_PAGE_BYTES];
+        pack_message_620(&mut page, NVDM_TYPE_RM_RPC, &rpc, &body, false, None).unwrap();
+        f.page(slot).copy_from_slice(&page);
+    };
+
+    // 1. First 0x402c_0101 lazily allocates NV40_I2C (0x402c) under
+    //    (internal_client, internal_subdevice) with 0-byte params and returns stock RTX 5090
+    //    port info bytes; subsequent FINN-serialized 0x402c_0105 read reuses internal_i2c
+    //    with RM_CONTROL_FLAG_SERIALIZED (0x2), decodes 24-byte reply, and error 0x14 leaves
+    //    caller buffer untouched.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.static_info.internal_device = 0x0080_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        // Stock 621.47 RTX 5090 0x402c_0101 port info bytes (#268).
+        let stock_ports: [u8; 16] = [
+            0x01, 0x11, 0x01, 0x17, 0x17, 0x17, 0x17, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x10,
+        ];
+        // Golden 88-byte FINN reply carrying 24 IT8915FN pin bytes.
+        let expected_24: [u8; 24] = [
+            0x2f, 0x44, 0x16, 0xa8, 0x2f, 0x3a, 0x17, 0x0c, 0x2f, 0x30, 0x17, 0x70, 0x2f, 0x26,
+            0x17, 0xd4, 0x2f, 0x1c, 0x18, 0x38, 0x2f, 0x12, 0x18, 0x9c,
+        ];
+        let mut finn_reply = [0u8; i2c::FINN_I2C_BUFFER_24_BYTES];
+        let reply_req = i2c::I2cBufferRwRequest {
+            port_id: 3,
+            flags: 0,
+            device_address: 0x56,
+            write: true, // write helper fills payload bytes into FINN reply bitstream
+            war_flags: 0,
+            register_address: 0x80,
+            message_length: 24,
+            message_ptr: 1,
+        };
+        assert_eq!(
+            i2c::encode_i2c_buffer_rw_finn(&reply_req, Some(&expected_24), &mut finn_reply),
+            Some(i2c::FINN_I2C_BUFFER_24_BYTES)
+        );
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            0,
+        );
+        push_ctrl_reply(
+            &mut f,
+            1,
+            1,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_GET_PORT_INFO,
+            0,
+            0,
+            &stock_ports,
+        );
+        push_ctrl_reply(
+            &mut f,
+            2,
+            2,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_TRANSACTION,
+            0,
+            i2c::RM_CONTROL_FLAG_SERIALIZED,
+            &finn_reply,
+        );
+        // Fourth RPC: I2C error (0x14) with no payload echo-back (as measured on non-Astral 5090).
+        push_ctrl_reply(
+            &mut f,
+            3,
+            3,
+            0xc1d0_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            i2c::CMD_I2C_TRANSACTION,
+            0x14,
+            i2c::RM_CONTROL_FLAG_SERIALIZED,
+            &[],
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 4);
+
+        let mut p1 = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p1),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(p1, stock_ports);
+        assert_eq!(s.internal_i2c, GspRuntimeSession::INTERNAL_I2C_HANDLE);
+        assert_eq!(i2c::parse_i2c_usable_port_mask(&p1), 0b0111_1010);
+        assert_eq!(s.rpc_seq, 2);
+
+        // Pointer-bearing 0x402c_0105 / 0x402c_0102 must be refused on the flat path.
+        let mut flat_96 = [0u8; 96];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_TRANSACTION, &mut flat_96),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.rpc_seq, 2);
+
+        // FINN-serialized 0x402c_0105 read reuses cached internal_i2c and decodes 24 bytes.
+        let read_req = i2c::I2cBufferRwRequest {
+            port_id: 3,
+            flags: 0,
+            device_address: 0x56,
+            write: false,
+            war_flags: 0,
+            register_address: 0x80,
+            message_length: 24,
+            message_ptr: 0x10000,
+        };
+        let mut msg = [0u8; 24];
+        assert_eq!(
+            s.forward_i2c_buffer_rw_live(&mut f.bar, &read_req, &mut msg),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(msg, expected_24);
+        assert_eq!(s.rpc_seq, 3);
+
+        // Verify cmdq entry 2 carried RM_CONTROL_FLAG_SERIALIZED (0x2) and 88-byte FINN payload.
+        let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+        let off2 = s.queues.cmdq_entry(2) as usize;
+        let (_, rpc2, body2) =
+            unpack_message_620(&mem[off2..off2 + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc2.function, func::GSP_RM_CONTROL);
+        assert_eq!(
+            u32::from_le_bytes(body2[4..8].try_into().unwrap()),
+            GspRuntimeSession::INTERNAL_I2C_HANDLE
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[8..12].try_into().unwrap()),
+            i2c::CMD_I2C_TRANSACTION
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[16..20].try_into().unwrap()),
+            i2c::FINN_I2C_BUFFER_24_BYTES as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(body2[20..24].try_into().unwrap()),
+            i2c::RM_CONTROL_FLAG_SERIALIZED
+        );
+
+        // Status 0x14 (no I2C slave) leaves caller buffer untouched.
+        let mut sentinel = [0xa5u8; 24];
+        assert_eq!(
+            s.forward_i2c_buffer_rw_live(&mut f.bar, &read_req, &mut sentinel),
+            Ok(NvStatus(0x14))
+        );
+        assert_eq!(sentinel, [0xa5u8; 24]);
+        assert_eq!(s.rpc_seq, 4);
+    }
+
+    // 2. GSP-RM refusal of NV40_I2C returns Ok(NOT_SUPPORTED) without caching or sending control.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            GspRuntimeSession::INTERNAL_I2C_HANDLE,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            NvStatus::NOT_SUPPORTED.0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Ok(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(s.internal_i2c, 0);
+        assert_eq!(s.rpc_seq, 1);
+    }
+
+    // 3. Unresolved NV40_I2C allocation blocks subsequent attempts with 0x40.
+    {
+        let mut f = Fixture::new();
+        let s = unsafe { &mut *f.session };
+        s.ready = true;
+        s.static_info.internal_client = 0xc1d0_0001;
+        s.internal_subdevice = 0x2080_0001;
+
+        push_alloc_reply(
+            &mut f,
+            0,
+            0,
+            0xc1d0_0001,
+            0x2080_0001,
+            0xdead_402c,
+            GspRuntimeSession::INTERNAL_I2C_CLASS,
+            0,
+        );
+        f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+
+        let mut p = [0u8; 16];
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Err(NvStatus::INVALID_DATA)
+        );
+        assert_eq!(s.internal_i2c, 0);
+        assert_eq!(
+            s.forward_rm_control_live(&mut f.bar, i2c::CMD_I2C_GET_PORT_INFO, &mut p),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(s.rpc_seq, 1);
     }
 }
 

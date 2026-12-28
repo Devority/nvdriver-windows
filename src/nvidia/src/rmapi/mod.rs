@@ -10,6 +10,7 @@ mod allocation_tests;
 mod capabilities;
 pub mod caps_v1;
 pub mod channel;
+pub mod channel_image;
 mod classes;
 pub mod client;
 mod dma;
@@ -23,6 +24,7 @@ mod packet;
 pub mod pid_info;
 pub mod process;
 pub mod recovery;
+pub mod reported;
 pub mod runlist;
 pub mod rusd;
 pub use packet::{check_admin_escape, check_kmt_escape, EscapeHandles};
@@ -43,6 +45,10 @@ mod bios_info_v2_vectors;
 pub mod brand_caps;
 pub mod build_versions;
 pub mod cache;
+#[cfg(test)]
+mod channel_oracle_tests;
+#[cfg(test)]
+mod channel_rm_tests;
 pub mod clock_log;
 pub mod control_access;
 pub mod control_lookup;
@@ -64,8 +70,14 @@ pub mod engines;
 pub mod escape;
 pub mod escape_table;
 pub mod event;
+#[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
+mod gp100_clock_stock_tests;
 pub mod gpu;
 pub mod gpu_info;
+#[cfg(test)]
+mod gpu_tests;
 pub mod gv100_clock_steps;
 pub mod hdmi_frl;
 pub mod kepler470_abi;
@@ -74,12 +86,19 @@ pub mod kernel_graphics;
 pub mod l2_layout;
 pub mod maxwell_therm;
 pub mod mem_mapper;
+#[cfg(test)]
+mod memory_tests;
+pub mod node;
 pub mod nvml_ctrl;
 #[cfg(test)]
 mod oracle_tests;
 pub mod power_log;
 pub mod providers;
 pub mod r620_translate;
+#[cfg(test)]
+mod replay_tests;
+#[cfg(test)]
+mod scrub_glue_tests;
 pub mod server;
 #[cfg(test)]
 mod server_tests;
@@ -91,6 +110,24 @@ pub mod system;
 pub mod util_log;
 pub mod vaspace;
 pub use controls::fill_gr_info_entries;
+
+/// Runs an extended control through the REA batches in their established order.
+///
+/// The batch order is part of the original dispatch behavior: the first batch
+/// that knows the command wins. Keep every caller on this path so a new batch
+/// cannot be added to one call site and forgotten at another.
+pub(crate) fn dispatch_extended(cmd: u32, params: &mut [u8]) -> Option<nv_win_abi::NvStatus> {
+    ctrl_ext::dispatch(cmd, params)
+        .or_else(|| ctrl_ext2::dispatch(cmd, params))
+        .or_else(|| ctrl_ext3::dispatch(cmd, params))
+        .or_else(|| ctrl_ext4::dispatch(cmd, params))
+        .or_else(|| ctrl_ext5::dispatch(cmd, params))
+        .or_else(|| ctrl_ext6::dispatch(cmd, params))
+        .or_else(|| ctrl_ext7::dispatch(cmd, params))
+        .or_else(|| ctrl_ext8::dispatch(cmd, params))
+        .or_else(|| ctrl_ext9::dispatch(cmd, params))
+        .or_else(|| ctrl_ext10::dispatch(cmd, params))
+}
 
 use crate::gpu::gsp_pointer_controls;
 use crate::gpu::gsp_rpc::{func as gsp_func, GspAbiVersion, MSG_PAGE_BYTES, RPC_HEADER_BYTES};
@@ -318,6 +355,8 @@ pub struct RmServer {
     /// `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` as this adapter's firmware answered
     /// it at start. Not queried on GB202, whose slot is the stock capture.
     zcull_info: Option<[u32; 10]>,
+    /// Shader, memory and bus words of a chip other than GB202, from its firmware.
+    pub reported: reported::Reported,
     vram_used: u64,
     /// Bytes of WDDM allocations now in video memory, `+0x4928` in 621.47.
     resident_bytes: u64,
@@ -377,6 +416,7 @@ impl RmServer {
             vram_total: DEFAULT_VRAM_BYTES,
             vram_reported: false,
             zcull_info: None,
+            reported: reported::Reported::NONE,
             vram_used: 0,
             resident_bytes: 0,
             registration: identity::Registration::active(0x0100),
@@ -422,6 +462,7 @@ impl RmServer {
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_reported = false;
         self.zcull_info = None;
+        self.reported.forget();
         self.vram_used = 0;
         self.resident_bytes = 0;
         self.pid_vram_ctx = 0;
@@ -581,6 +622,8 @@ impl RmServer {
             if self.vram_reported {
                 write_reported_vram(identity, self.vram_total, out);
             }
+            // The total supplies fallback FB entries. Learned BAR1 and heap sizes take precedence.
+            self.reported.write_private(out);
             if let Some(words) = self.zcull_info {
                 write_reported_zcull(words, out);
             }
@@ -1847,12 +1890,17 @@ impl RmServer {
             && self.registration.attached()
         {
             if let Some(query) = self.registration.heap_query {
-                return controls::indexed_gb202(
+                let status = controls::indexed_gb202(
+                    identity,
                     cmd,
                     self.gpu_id(),
                     params,
                     Some((query, h_client, h_object)),
                 );
+                if status == NvStatus::OK && !controls::specs_are_gb202(identity) {
+                    self.reported.answer(cmd, params, true);
+                }
+                return status;
             }
         }
         if h_client != 0 && h_object == h_client {
@@ -1904,13 +1952,25 @@ impl RmServer {
         if cmd == controls::cmd::NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO {
             return self.cpu.write_control(params);
         }
-        controls::dispatch_registered(
+        let status = controls::dispatch_registered(
             identity,
             &self.registration,
             self.control_storage,
             cmd,
             params,
-        )
+        );
+        if status == NvStatus::OK && !controls::specs_are_gb202(identity) {
+            self.reported.answer(cmd, params, false);
+        }
+        status
+    }
+
+    /// [`fill_gr_info_entries`] with the counts of this adapter.
+    pub fn fill_gr_info(&self, identity: Option<ProbedIdentity>, entries: &mut [u8]) {
+        fill_gr_info_entries(identity, entries);
+        if !controls::specs_are_gb202(identity) {
+            self.reported.answer_gr_info(entries);
+        }
     }
 
     #[inline(never)]
@@ -1954,7 +2014,11 @@ impl RmServer {
                 }
                 // Live-verified [O] on RTX 5090 stock 621.01 (KiB counters):
                 let total_kb = (self.vram_total >> 10) as u32;
-                let reserved_kb = 420u32 * 1024;
+                let reserved_kb = if controls::specs_are_gb202(identity) {
+                    420u32 * 1024
+                } else {
+                    0
+                };
                 let usable_kb = total_kb.saturating_sub(reserved_kb);
                 // 621.47 1418cb608..1418cb62a: usable minus the resident WDDM allocations.
                 // RM heap objects are not part of it.
@@ -2960,11 +3024,9 @@ pub fn fill_umdriver_private_with_inventory(
         out[0x00b0..0x00b4].copy_from_slice(&vid_khz.to_le_bytes());
     }
 
-    // The live 621.01 GB202 profile is keyed by chip ID (`0x1b2` = arch 0x1b0,
-    // impl 2) so all GB202 SKUs (RTX 5090 0x2b85, RTX 5090 D 0x2b87, etc.)
-    // stay on the captured capability blocks while non-GB202 chips use their
-    // own profile.
-    let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621 && (arch_id, impl_id) == (0x1b0, 2);
+    // GB203 shares the capability blocks; its board-specific words come from GSP-RM.
+    let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621
+        && ((arch_id, impl_id) == (0x1b0, 2) || capabilities::gb202(identity));
     if out.len() >= UMDRIVERPRIVATE_OFF_BOARD_ID_B + 4 {
         // Cached `NV2080_CTRL_GR_INFO[63]` table at `+0x01EB..+0x03E3` (63 * 8B `(index, data)`),
         // read directly by `nvoglv64.dll` (`0x180a79e0d`) to serve `NV2080_CTRL_CMD_GR_GET_INFO`.
@@ -2989,8 +3051,13 @@ pub fn fill_umdriver_private_with_inventory(
             let specs = controls::chip_specs(identity);
             if single_gb202 && capabilities::gb202(identity) {
                 capabilities::write_private(out);
+                if !controls::specs_are_gb202(identity) {
+                    // Bus width and L2 size of the GB202 board.
+                    out[0x24..0x28].fill(0);
+                    out[0xfc..0x100].fill(0);
+                }
             } else if out.len() == UMDRIVERPRIVATE_SIZE_621 {
-                // Never on Blackwell2: GB203/205/206/207 start live and have
+                // GB205/206/207 start live and have
                 // no capture behind these bytes, so they keep the values the
                 // common serializer wrote (see `write_private_gsp_compat`).
                 if let Some(id) = identity {
@@ -3200,9 +3267,11 @@ pub fn fill_umdriver_private_with_inventory(
         out[0xccbc..0xccc0].copy_from_slice(&1u32.to_le_bytes());
         out[0xccc0..0xccc4].copy_from_slice(&1u32.to_le_bytes());
         // Both require the same upstream adapter capability
-        // (0x1419564e6..526), absent in both 621.01 GB202 captures.
+        // (0x1419564e6..526), absent in both 621.01 GB202 captures and set in
+        // the 621.47 reply of a GB203.
         for offset in [0xccd4, 0xccd8] {
-            out[offset..offset + 4].copy_from_slice(&u32::from(!single_gb202).to_le_bytes());
+            out[offset..offset + 4]
+                .copy_from_slice(&u32::from(!controls::specs_are_gb202(identity)).to_le_bytes());
         }
         out[0xcce8..0xccec].copy_from_slice(&1u32.to_le_bytes());
         out[0xccec..0xccf0].copy_from_slice(&1u32.to_le_bytes());
@@ -3617,11 +3686,14 @@ pub fn native_preemption_for_model(
     model: u32,
 ) -> crate::scheduler::capabilities::Capabilities {
     let mut caps = crate::scheduler::capabilities::Capabilities::default();
+    // 1418b2b2c..b51 and 1418b3724..3742 compare the architecture, not the
+    // chip. FlushTlb and the semaphore releases need these two bits on every
+    // chip StartDevice admits, not only on the GB202 of the attach snapshot.
+    caps.update_architecture(
+        identity.boot_id.architecture,
+        identity.boot_id.implementation,
+    );
     if capabilities::gb202(Some(identity)) {
-        caps.update_architecture(
-            identity.boot_id.architecture,
-            identity.boot_id.implementation,
-        );
         caps.update(settings, model, capabilities::bus_entry(0, 0), false, 0);
     }
     caps
@@ -6190,11 +6262,23 @@ pub(crate) mod tests {
         make_nvl_hdr(esc_id::KMD_GET_VRAM_MEMORY_INFO, 0x54)
             .encode(&mut mem_pkt[..0x30])
             .unwrap();
-        srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();
-        let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
-        assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
-        assert!(mem.usable_vram_kb < mem.total_vram_kb);
-        assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
+        let gb203_boot42 = (0x1b3 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb203 = ProbedIdentity {
+            boot42: gb203_boot42,
+            boot_id: BootId::decode(0, gb203_boot42),
+            ..gb202
+        };
+        for (identity, reserved_kb) in [
+            (Some(gb203), 0),
+            (Some(gb202), 420 * 1024),
+            (None, 420 * 1024),
+        ] {
+            srv.dispatch_nvl_escape(identity, &mut mem_pkt).unwrap();
+            let mem = KmdVramMemoryInfo::decode(&mem_pkt[0x30..0x54]).unwrap();
+            assert_eq!(mem.total_vram_kb, 32 * 1024 * 1024);
+            assert_eq!(mem.total_vram_kb - mem.usable_vram_kb, reserved_kb);
+            assert_eq!(mem.free_vram_kb, mem.usable_vram_kb);
+        }
         // The values of a stock RTX 2060 SUPER capture: 0x7d1800 - 0x6d832c KiB in use.
         srv.set_resident_bytes(0xf_94d4 << 10);
         srv.dispatch_nvl_escape(Some(gb202), &mut mem_pkt).unwrap();

@@ -688,7 +688,13 @@ pub(crate) unsafe fn admin_gr_get_info(
     let mut st_gr = NvStatus::INVALID_ARGUMENT;
     let eslice = unsafe { core::slice::from_raw_parts_mut(ep.cast::<u8>(), bytes) };
     if copy_in(ptr, eslice) {
-        nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+        if ctx_ptr.is_null() {
+            nv_win_core::rmapi::fill_gr_info_entries(identity, eslice);
+        } else {
+            let _state_guard =
+                unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+            unsafe { &*(&raw const (*ctx_ptr).rm_server) }.fill_gr_info(identity, eslice);
+        }
         if copy_out(ptr, eslice) {
             st_gr = NvStatus::OK;
         }
@@ -817,6 +823,88 @@ pub(crate) unsafe fn admin_caps_v1(
         },
         copy_out,
     )
+}
+
+/// Marshals pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, `I2C_BUFFER_RW`)
+/// at `PASSIVE_LEVEL` for both `\\.\NvAdminDevice` and `DxgkDdiEscape` callers (`#268`).
+///
+/// Validates `(h_client, h_object)` first, copies any outbound write bytes from user space
+/// outside all spinlocks, forwards the FINN-serialized payload to GSP-RM under
+/// `gsp_lock -> state_lock`, and copies read bytes back to user space only when GSP-RM
+/// returns `NV_OK` (leaving the user buffer untouched on error such as `0x14`).
+#[inline(never)]
+pub(crate) unsafe fn admin_i2c_transaction_buffer_rw(
+    ctx_ptr: *mut WddmAdapterContext,
+    h_client: u32,
+    h_object: u32,
+    params: Option<&[u8]>,
+    copy_in: impl FnOnce(u64, &mut [u8]) -> bool,
+    copy_out: impl FnOnce(u64, &[u8]) -> bool,
+) -> NvStatus {
+    let handle_check = if !ctx_ptr.is_null() {
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let rm_server = unsafe { &*(&raw const (*ctx_ptr).rm_server) };
+        rm_server.check_control_handles(h_client, h_object)
+    } else {
+        let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
+        if srv_ptr.is_null() {
+            Err(NvStatus::INVALID_CLIENT)
+        } else {
+            let _guard = unsafe { ADMIN_LOCK.lock_raise_to_dpc() };
+            let srv = unsafe { &*srv_ptr };
+            srv.check_control_handles(h_client, h_object)
+        }
+    };
+    if let Err(st) = handle_check {
+        return st;
+    }
+    let Some(raw_params) = params else {
+        return NvStatus::INVALID_ARGUMENT;
+    };
+    let req = match nv_win_core::gpu::hwmon_12vhpwr::parse_i2c_buffer_rw_params(raw_params) {
+        Ok(r) => r,
+        Err(st) => return st,
+    };
+    if ctx_ptr.is_null() {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    let len = req.message_length as usize;
+    let msg_raw = unsafe { ExAllocatePool2(POOL_FLAG_NON_PAGED, len, NVWIN_POOL_TAG) };
+    if msg_raw.is_null() {
+        return NvStatus::INSUFFICIENT_RESOURCES;
+    }
+    let msg_slice = unsafe { core::slice::from_raw_parts_mut(msg_raw.cast::<u8>(), len) };
+    let mut status = if req.write {
+        if !copy_in(req.message_ptr, msg_slice) {
+            unsafe { ExFreePoolWithTag(msg_raw, NVWIN_POOL_TAG) };
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        NvStatus::OK
+    } else {
+        nv_win_core::le::idx::zero(msg_slice);
+        NvStatus::OK
+    };
+    if status == NvStatus::OK {
+        let _gsp_guard =
+            crate::dxgk::GspLockGuard::acquire(unsafe { &*(&raw const (*ctx_ptr).gsp_lock) });
+        let _state_guard = unsafe { (&*(&raw const (*ctx_ptr).state_lock)).lock_raise_to_dpc() };
+        let gsp_ptr = unsafe { (&raw const (*ctx_ptr).gsp_session).read() };
+        if gsp_ptr.is_null() {
+            status = NvStatus::NOT_SUPPORTED;
+        } else {
+            let mut bar0 =
+                unsafe { crate::pci::MappedBar0::registers(&raw const (*ctx_ptr).bar0_map) };
+            let gsp = unsafe { &mut *gsp_ptr };
+            status = match gsp.forward_i2c_buffer_rw_live(&mut bar0, &req, msg_slice) {
+                Ok(st) | Err(st) => st,
+            };
+        }
+    }
+    if status == NvStatus::OK && !req.write && !copy_out(req.message_ptr, msg_slice) {
+        status = NvStatus::INVALID_ARGUMENT;
+    }
+    unsafe { ExFreePoolWithTag(msg_raw, NVWIN_POOL_TAG) };
+    status
 }
 
 /// Marshals `NVOS54_PARAMETERS` (`RM_CONTROL = 0x05000024`) over `\\.\NvAdminDevice` at
@@ -969,6 +1057,36 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
         return Ok(total);
     }
+    // Handle pointer-bearing `NV402C_CTRL_CMD_I2C_TRANSACTION` (`0x402c_0105`, 0x60 B)
+    // via FINN serialization at PASSIVE_LEVEL (#268).
+    if req.cmd == nv_win_core::gpu::hwmon_12vhpwr::CMD_I2C_TRANSACTION {
+        let params_opt =
+            if psize != nv_win_core::gpu::hwmon_12vhpwr::NV402C_CTRL_I2C_TRANSACTION_PARAMS_BYTES {
+                Some(&[][..])
+            } else if bounce_raw.is_null() {
+                None
+            } else {
+                Some(unsafe { core::slice::from_raw_parts(bounce_raw.cast::<u8>(), psize) })
+            };
+        let st_i2c = unsafe {
+            admin_i2c_transaction_buffer_rw(
+                ctx_ptr,
+                req.h_client,
+                req.h_object,
+                params_opt,
+                |va, dst| copy_from_user(va, dst),
+                |va, src| copy_to_user(va, src),
+            )
+        };
+        if !bounce_raw.is_null() {
+            unsafe { ExFreePoolWithTag(bounce_raw, NVWIN_POOL_TAG) };
+        }
+        req.status = st_i2c.0;
+        let _ = req.encode(&mut buf[payload_off..payload_off + RmControl::SIZE]);
+        buf[NvAdminIoctlHeader::SIZE + 0x2c..NvAdminIoctlHeader::SIZE + 0x30]
+            .copy_from_slice(&NVL_ESC_STATUS_SUCCESS.to_le_bytes());
+        return Ok(total);
+    }
     let mut clk_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut clk_v2_len: usize = 0;
     let mut clk_info_user_ptr: u64 = 0;
@@ -983,7 +1101,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             if !vp.is_null() {
                 let vslice =
                     unsafe { core::slice::from_raw_parts_mut(vp.cast::<u8>(), CLK_1037_SIZE) };
-                vslice.fill(0);
+                nv_win_core::le::idx::zero(vslice);
                 vslice[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
                 clk_info_user_ptr = ptr;
                 clk_info_count = cnt;
@@ -1007,7 +1125,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
                 let vslice = unsafe {
                     core::slice::from_raw_parts_mut(vp.cast::<u8>(), BUS_GET_INFO_V2_SIZE)
                 };
-                vslice.fill(0);
+                nv_win_core::le::idx::zero(vslice);
                 vslice[0..4].copy_from_slice(&(cnt as u32).to_le_bytes());
                 if unsafe { copy_from_user(ptr, &mut vslice[4..4 + cnt * 8]) } {
                     bus_info_user_ptr = ptr;
@@ -1060,7 +1178,7 @@ pub(crate) unsafe fn handle_admin_rm_control_nvos54(
             let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
             let can_gsp = !keep_local_first
                 && !gsp_ptr.is_null()
-                && matches!(req.cmd >> 16, 0x0073 | 0x0080 | 0x2080)
+                && matches!(req.cmd >> 16, 0x0073 | 0x0080 | 0x2080 | 0x402c | 0x9096)
                 && nv_win_core::gpu::gsp_pointer_controls::forwards_flat(
                     nv_win_core::gpu::gsp_rpc::GspAbiVersion::R620,
                     req.cmd,
