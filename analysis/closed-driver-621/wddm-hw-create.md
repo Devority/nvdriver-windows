@@ -132,3 +132,22 @@ whereas a nonzero argument selects base `+0x1090`.
 The driver's own address allocation and mapping lifetime remain open.
 Copying a captured virtual address would give no guarantee of a valid
 mapping in a new process. Keep advertisement disabled.
+
+## Context group ID at `+0x48` [A/D]
+
+`0x141915c90` creates the virtual context's group (handle `0xff0e0000`
+at `+0x440`) and queries `0xa06c0106` into four bytes. It needs a
+successful query to publish the result at `+0x444`. The inherited path
+in `0x14198bec0` follows channel `+0x8c8` → queue `+0x38` to that
+context and takes the handle and ID into channel `+0x124` and `+0x130`.
+`0x14198e5b0` instead takes that pair from its second argument at
+`+0xc0` and `+0xc4`.
+
+The method entry at `0x140ee8820` (command field) selects `0x14054f4c0`.
+An absent group at object `+0x140` returns `0x31` without writing output.
+Otherwise the handler returns the dword at group `+0xf0`. The constructor
+`0x14054de40` calls `0x1406ddd60`, which stores the bitmap allocation
+from `0x1402adc90` there. This is the hardware group ID. The Rust RM
+table already tracks it independently of the object handle and creation
+serial. Its control handler covers resident groups, including copies.
+The miniport's GSP-owned groups still need their own verified source.
