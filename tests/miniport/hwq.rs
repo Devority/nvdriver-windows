@@ -168,6 +168,52 @@ fn feature_zero_requires_the_complete_interface_and_explicit_permission() {
 }
 
 #[test]
+fn queue_present_checks_the_owner_and_optional_header_before_dma() {
+    use crate::dxgk::dxgk_ddi_present_to_hw_queue as present;
+    const INVALID_HANDLE: i32 = 0xc000_0008u32 as i32;
+    const ILLEGAL: i32 = 0xc000_001du32 as i32;
+    let null = core::ptr::null_mut();
+    assert_eq!(unsafe { present(null, null) }, INVALID_HANDLE);
+    for mode in [None, Some(TRACK)] {
+        with_adapter(mode, |ctx| {
+            let mut c = context(ctx, 0xc000_0001, 0);
+            let q = create(&mut c);
+            let check = move |size: u32, data: *const u8, expected| {
+                let mut args = [0u64; 0xa8 / 8];
+                args[0x68 / 8] = 1 << 32; // Blt
+                args[0x98 / 8] = u64::from(size);
+                args[0xa0 / 8] = data as u64;
+                let before = args;
+                let status = unsafe { present(q.cast(), args.as_mut_ptr().cast()) };
+                assert_eq!(status, expected);
+                assert_eq!(args, before);
+            };
+            let owner = unsafe { core::mem::take(&mut (*q).owner) };
+            check(0, core::ptr::null(), INVALID_HANDLE);
+            unsafe { (*q).owner = owner };
+            assert_eq!(unsafe { present(q.cast(), null) }, 0xc000_000du32 as i32);
+            check(1, core::ptr::null(), NOT_SUPPORTED);
+            let mut bytes = [0u8; 0xc8];
+            let data = &mut bytes[1..];
+            check(0, data.as_ptr(), NOT_SUPPORTED);
+            check(0xc6, data.as_ptr(), ILLEGAL);
+            for size in [0x1cu32, 0xc7] {
+                for (i, word) in [0x4e56_4441, 0x0001_ffff, size, 1].into_iter().enumerate() {
+                    data[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                check(size, data.as_ptr(), NOT_SUPPORTED);
+                for at in [0, 6, 8, 12] {
+                    data[at] ^= 1;
+                    check(size, data.as_ptr(), ILLEGAL);
+                    data[at] ^= 1;
+                }
+            }
+            assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        });
+    }
+}
+
+#[test]
 fn switch_off_uses_the_old_model_and_leaves_the_table_empty() {
     with_adapter(None, |ctx| {
         let mut c = context(ctx, 0xc000_0001, 0);

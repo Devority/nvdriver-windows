@@ -5018,14 +5018,40 @@ unsafe extern "system" fn dxgk_ddi_present(h_context: Pvoid, args: Pvoid) -> NtS
     NtStatus::SUCCESS.raw()
 }
 
+/// PASSIVE_LEVEL. 621.47 14189ae30 dispatches through the queue's context.
 unsafe extern "system" fn dxgk_ddi_present_to_hw_queue(
     h_hw_queue: Pvoid,
     args: Pvoid,
 ) -> NtStatusRaw {
-    if h_hw_queue.is_null() || args.is_null() {
+    // SAFETY: Dxgkrnl pins the wrapper for the call. Only test the stored identity.
+    if h_hw_queue.is_null() || unsafe { (*h_hw_queue.cast::<WddmHwQueueWrapper>()).owner } == 0 {
+        return nv_win_core::scheduler::indexed::dispatch::INVALID_HANDLE as NtStatusRaw;
+    }
+    if args.is_null() {
         return NtStatus::INVALID_PARAMETER.raw();
     }
-    NtStatus::SUCCESS.raw()
+    // SAFETY: x64 DXGKARG_PRESENT. The UMD input is separate from the DMA output.
+    let p = args.cast::<u8>();
+    let size = unsafe { p.add(0x98).cast::<u32>().read_unaligned() };
+    if size != 0 {
+        let data = unsafe { p.add(0xa0).cast::<*const u8>().read_unaligned() };
+        if !data.is_null() {
+            if !matches!(size, 0x1c | 0xc7) {
+                return NtStatus::ILLEGAL_INSTRUCTION.raw();
+            }
+            // SAFETY: both accepted sizes cover the 16-byte header (141918650).
+            let [magic, version, length, tag] = unsafe { data.cast::<[u32; 4]>().read_unaligned() };
+            if magic != nv_win_core::scheduler::hw_queue_wire::MAGIC
+                || version >> 16 != 1
+                || length != size
+                || tag == 0
+            {
+                return NtStatus::ILLEGAL_INSTRUCTION.raw();
+            }
+        }
+    }
+    // Neither queue model emits the requested copy yet.
+    NtStatus::NOT_SUPPORTED.raw()
 }
 
 unsafe extern "system" fn dxgk_ddi_create_process(
