@@ -19,7 +19,7 @@
 //!   goes to node 0) and the context record user mode then sends;
 //! - USERD from the per-GPU pool as stock does it (here: the driver's own
 //!   page), the hardware channel id from the firmware (here: the token's
-//!   low word), the group id and the usable-entries value of the reply,
+//!   low word), the group id and proof of the bound ring's actual size,
 //!   the per-address-space mapping at `+5Ch` and the remaining reply
 //!   fields (`+78h`, `+7Ch`, `+84h`); see wddm-hw-create.md;
 //! - proof that the mapped vector fires for the queue on this GPU, the

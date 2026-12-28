@@ -15,6 +15,7 @@
 //! submit call. The miniport writes only the channel's put index and the
 //! doorbell, inside the submit call (READ). It writes nothing for the
 //! progress fence.
+use super::hw_queue::NODE_CONTEXT_SCHEDULING;
 use nv_win_abi::NvStatus;
 
 /// `'ADVN'` as the dword at `+0` of every private-data record.
@@ -40,8 +41,8 @@ const LINKED_SIZE: usize = 0x1C;
 /// `ContextSchedulingSupported`, bits 16..31 `MaxInFlightHwQueueBuffers`.
 /// MEASURED on stock with hardware scheduling on: `000C0001h` on the 3D
 /// node, `00200001h` on the one copy node that takes queues, 0 elsewhere.
-pub const NODE_FLAGS_3D: u32 = 0x000C_0001;
-pub const NODE_FLAGS_COPY: u32 = 0x0020_0001;
+pub const NODE_FLAGS_3D: u32 = MAX_IN_FLIGHT_3D << 16 | NODE_CONTEXT_SCHEDULING;
+pub const NODE_FLAGS_COPY: u32 = MAX_IN_FLIGHT_COPY << 16 | NODE_CONTEXT_SCHEDULING;
 /// The same two limits as numbers (stock registry defaults, READ).
 pub const MAX_IN_FLIGHT_3D: u32 = 0x0C;
 pub const MAX_IN_FLIGHT_COPY: u32 = 0x20;

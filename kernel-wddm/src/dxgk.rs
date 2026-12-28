@@ -6414,7 +6414,7 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     if let Some(r) = request.filter(|r| r.user_ring() && mode.advertised(cw.node_ordinal)) {
         // A failure leaves the queue without a channel: its submissions
         // are refused, as before.
-        unsafe { bind_queue_ring(ctx, cw.handle, handle, &r, arg) };
+        unsafe { bind_queue_ring(ctx, cw, handle, &r, arg) };
     }
     NtStatus::SUCCESS.raw()
 }
@@ -6425,13 +6425,18 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
 #[inline(never)]
 unsafe fn bind_queue_ring(
     ctx: *mut WddmAdapterContext,
-    context: u32,
+    context: &WddmContextWrapper,
     handle: u32,
     request: &nv_win_core::scheduler::hw_queue_wire::QueueRequest,
     arg: &mut DxgkArgCreateHwQueue,
 ) {
-    use nv_win_core::scheduler::hw_queue_wire::{write_queue_reply, QueueReply, MAX_IN_FLIGHT_3D};
+    use nv_win_core::scheduler::hw_queue_wire::{write_queue_reply, QueueReply};
     let Some(entries) = request.ring_entries() else {
+        return;
+    };
+    let Some(usable_entries) =
+        nv_win_core::rmapi::queue_usable_entries(context.node_ordinal, entries)
+    else {
         return;
     };
     if unsafe { (*ctx).hw_exec.is_null() || (*ctx).gsp_session.is_null() } {
@@ -6441,7 +6446,7 @@ unsafe fn bind_queue_ring(
         let _gsp_guard = GspLockGuard::acquire(unsafe { &(*ctx).gsp_lock });
         let hw = unsafe { &mut *(*ctx).hw_exec };
         let gsp = unsafe { &mut *(*ctx).gsp_session };
-        hw.find_channel(context).and_then(|ch| {
+        hw.find_channel(context.handle).and_then(|ch| {
             let bar0 = unsafe { &mut *(&raw mut (*ctx).bar0_map) };
             unsafe { hw.open_queue_ring(Some(gsp), bar0, ch, request.ring_va, entries) }
                 .map(|(slot, token)| (ch, slot, token))
@@ -6462,7 +6467,7 @@ unsafe fn bind_queue_ring(
     }
     // The fields whose meaning is established. The channel id is the
     // token's low word (INFERRED); the group id is not derived from
-    // stock yet (see `hwq`). Only node 0 binds, so its limit applies.
+    // stock yet (see `hwq`).
     if !arg.p_private_driver_data.is_null() {
         let data = unsafe {
             core::slice::from_raw_parts_mut(
@@ -6476,7 +6481,7 @@ unsafe fn bind_queue_ring(
                 queue_id: u64::from(handle),
                 group_id: 0,
                 channel_id: token & 0xffff,
-                usable_entries: entries / MAX_IN_FLIGHT_3D,
+                usable_entries,
             },
         );
     }

@@ -81,6 +81,28 @@ respectively. Every other row, including the first copy engine, has
 zero flags and `0, 0, 4` in those fields. This also holds for all 19
 software rows. The GB202 copy ordinal 4 cannot be used on GB203.
 
+## Node descriptors and ring limits [A/D]
+
+`0x14188dc40` calls `0x1418b05c0` and `0x1419511f0` with the adapter's
+node table at `+0xed8`. Descriptor `+4` bits 19 or 25 select public
+flag 0. `0x140e4e280` reads the limit at table `+0x3060` for role 1 or
+`+0x3064` for roles `0xb..0xd`. An ordinal cannot select a limit on its
+own. `0x1419513b0` writes the same enable predicate at private `+8`,
+bit 25 alone at `+0x1c`, and the selected limit at `+0x14`. On the
+software branch `+0x14` is 4 with adapter bit 45 set and 2 otherwise.
+Private `+4` reports any of bits 16, 23 or 24; `+0x0c` reports bit 7.
+The port's compact descriptors still have neither scheduling bit set.
+
+`0x140e71e10` stores the value from the ring object's slot `+0xd8`
+divided by 8 at channel `+0x230`, then divides by the `0x140e6fe20`
+limit for `+0x22c` (zero if there is no divisor). Channel flag `0x800`
+uses the preferred descriptor for the scheduling predicate. With a
+hardware descriptor, `0x140e1db30` resolves the channel ordinal to
+adapter `+0xcfdc` or `+0xcfe4` by role. `0x140e6fdd0` applies the
+`0x180` cap **after** division. The port models the admitted user-ring
+case only. Matching the supplied size to a live allocation and proving
+the selected descriptor are still prerequisites for binding.
+
 ## Queue reply [A/D]
 
 `0x1419166ac–0x14191676a` writes the following fields:
