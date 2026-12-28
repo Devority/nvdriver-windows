@@ -32,9 +32,8 @@ fn with_adapter(mode: Option<u32>, f: impl FnOnce(&mut WddmAdapterContext)) {
         storage.assume_init()
     };
     unsafe { ctx.dispatch_mutex.init() };
-    configure(mode);
+    ctx.hwq_mode = unsafe { Mode::start(&ctx.dxgk_interface, mode.unwrap_or(0), SUBMIT_READY) };
     f(&mut ctx);
-    configure(None);
 }
 
 fn context(ctx: &mut WddmAdapterContext, handle: u32, node: u32) -> Box<WddmContextWrapper> {
@@ -70,25 +69,71 @@ fn submit(ctx: &mut WddmAdapterContext, queue: *mut WddmHwQueueWrapper, progress
 
 #[test]
 fn trial_bits_cannot_override_readiness() {
-    assert_eq!(configure(None), 0);
-    assert!(!tracking() && !binding_enabled());
-    assert_eq!(configure(Some(0xffff_fff8)), 0);
-    assert_eq!(configure(Some(0xffff_ffff)), TRACK | ADVERTISE | BIND);
-    for mode in 0..=(TRACK | ADVERTISE | BIND) {
-        configure(Some(mode));
-        assert_eq!(tracking(), mode & TRACK != 0);
-        assert!(!binding_enabled(), "mode {mode}");
-        for node in 0..8 {
-            assert_eq!(advertised_in(mode, true, node), mode == 7 && node == NODE);
-            assert!(!advertised(node), "mode {mode} node {node}");
-        }
+    for mask in (0..=7).chain([0xffff_fff8, u32::MAX]) {
+        with_adapter(Some(mask), |ctx| {
+            assert_eq!(ctx.hwq_mode.tracking, mask & TRACK != 0);
+            assert!(!ctx.hwq_mode.enabled, "mask {mask}");
+        });
     }
-    configure(None);
-    assert!(!advertised_in(TRACK | ADVERTISE | BIND, false, NODE));
-    assert!(!advertised_in(TRACK | ADVERTISE | BIND, true, NODE + 1));
     // The binding names the context's channel slot and the member.
     assert_eq!(binding_parts(binding(63, 14)), (63, 14));
     assert_ne!(binding(0, 0), 0);
+}
+
+#[test]
+fn feature_zero_requires_the_complete_interface_and_explicit_permission() {
+    #[derive(Default)]
+    struct Reply {
+        calls: u32,
+        status: i32,
+        enabled: u8,
+        clean: bool,
+    }
+    unsafe extern "system" fn query(p: *mut Feature) -> i32 {
+        let arg = unsafe { &mut *p };
+        let r = unsafe { &mut *arg.device.cast::<Reply>() };
+        r.calls += 1;
+        r.clean = arg.id == 0 && arg.enabled == 0 && arg.reserved == [0; 3];
+        arg.enabled = r.enabled;
+        r.status
+    }
+    let mut reply = Reply::default();
+    let mut table: Interface26 = unsafe { core::mem::zeroed() };
+    table.prefix.size = size_of::<Interface26>() as u32;
+    table.prefix.version = DXGKDDI_INTERFACE_VERSION_WDDM2_6;
+    let start = |table: &Interface26, mask, ready| unsafe {
+        Mode::start(core::ptr::from_ref(table).cast(), mask, ready)
+    };
+    table.prefix.device_handle = (&raw mut reply).cast();
+    assert!(!start(&table, 7, true).enabled);
+    table.is_feature_enabled = Some(query);
+    table.prefix.device_handle = core::ptr::null_mut();
+    assert!(!start(&table, 7, true).enabled);
+    table.prefix.device_handle = (&raw mut reply).cast();
+    for mask in 0..=7 {
+        assert!(!start(&table, mask, SUBMIT_READY).enabled);
+        if mask != 7 {
+            assert!(!start(&table, mask, true).enabled);
+        }
+    }
+    table.prefix.size -= 1;
+    assert!(!start(&table, 7, true).enabled);
+    table.prefix.size += 1;
+    table.prefix.version = nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_5;
+    assert!(!start(&table, 7, true).enabled);
+    assert_eq!(reply.calls, 0);
+    table.prefix.version = DXGKDDI_INTERFACE_VERSION_WDDM2_6;
+    for (status, enabled, expected) in [(0, 0, false), (-1, 1, false), (0, 2, false), (1, 1, true)]
+    {
+        reply.status = status;
+        reply.enabled = enabled;
+        reply.clean = false;
+        let mode = start(&table, 7, true);
+        assert!(reply.clean && mode.tracking);
+        assert_eq!(mode.advertised(NODE), expected);
+        assert!(!mode.advertised(NODE + 1));
+    }
+    assert_eq!(reply.calls, 4);
 }
 
 #[test]
@@ -101,6 +146,21 @@ fn switch_off_uses_the_old_model_and_leaves_the_table_empty() {
         assert_eq!(ctx.wddm_state.hwq.created, 0);
         assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
         assert_eq!(ctx.wddm_state.hwq.in_use(), 0);
+    });
+}
+
+#[test]
+fn another_adapter_cannot_change_tracking_on_the_first() {
+    with_adapter(Some(TRACK), |first| {
+        with_adapter(None, |second| {
+            for (ctx, expected) in [(first, true), (second, false)] {
+                let mut c = context(ctx, 0xc000_0001, 0);
+                let q = create(&mut c);
+                let tracked = unsafe { (*q).tracked };
+                assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+                assert_eq!(tracked, expected);
+            }
+        });
     });
 }
 

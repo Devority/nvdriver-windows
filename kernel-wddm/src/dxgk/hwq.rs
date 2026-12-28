@@ -15,8 +15,6 @@
 //! doorbell. The queue DDIs validate and log those records here.
 //!
 //! BOUNDARY (not written; each keeps bit 1 unsafe on a card):
-//! - asking Windows whether the feature is enabled
-//!   (`DxgkCbIsFeatureEnabled(0)`), without which no node may report it;
 //! - the node list of the mode (no compute or clone nodes; compute work
 //!   goes to node 0) and the context record user mode then sends;
 //! - USERD from the per-GPU pool as stock does it (here: the driver's own
@@ -29,42 +27,17 @@
 //!   `DxgkDdiResumeHwEngine` and the type 0Ch fault report;
 //! - the kick takes the firmware lock; stock kicks under a per-node
 //!   spin lock.
-#[cfg(not(test))]
-use core::sync::atomic::{AtomicU32, Ordering};
-
-/// `Trial\HwQueues`, read at device start.
-#[cfg(not(test))]
-static MODE: AtomicU32 = AtomicU32::new(0);
-
-#[cfg(not(test))]
-fn mode() -> u32 {
-    MODE.load(Ordering::Relaxed)
-}
-#[cfg(not(test))]
-fn set_mode(mode: u32) {
-    MODE.store(mode, Ordering::Relaxed);
-}
-
-// Host tests run in parallel in one process and other test modules call
-// the same queue DDIs, so there the value belongs to the test's thread.
-#[cfg(test)]
-std::thread_local! {
-    static MODE: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-}
-#[cfg(test)]
-fn mode() -> u32 {
-    MODE.with(core::cell::Cell::get)
-}
-#[cfg(test)]
-fn set_mode(mode: u32) {
-    MODE.with(|m| m.set(mode));
-}
+use super::{DxgkInterface, Handle, NtStatusRaw, Pvoid, REGISTERED_INTERFACE};
+use core::mem::{offset_of, size_of};
+use nv_win_abi::wddm::DXGKDDI_INTERFACE_VERSION_WDDM2_6;
+use nv_win_core::scheduler::hw_queue_wire::{may_advertise, Enablement};
 
 pub(crate) const TRACK: u32 = 1;
 pub(crate) const ADVERTISE: u32 = 2;
 /// Bit 2: a tracked queue with a user-mode ring gets a channel in its
 /// context's group, and its submissions write put and the doorbell.
 pub(crate) const BIND: u32 = 4;
+pub(super) const MASK: u32 = TRACK | ADVERTISE | BIND;
 
 /// What a bound queue's table binding says: the executor's channel slot
 /// of the context and the member slot of the queue in it.
@@ -75,14 +48,8 @@ pub(crate) const fn binding_parts(binding: u32) -> (usize, usize) {
     ((binding >> 8 & 0xffff) as usize, (binding & 0xff) as usize)
 }
 
-/// Queues get channels.
-pub(crate) fn binding_enabled() -> bool {
-    SUBMIT_READY && mode() & (TRACK | BIND) == TRACK | BIND
-}
-
-/// The trial mask cannot supply OS permission, the hardware context
-/// record, or the suspend/reset and ring teardown contracts.
-const SUBMIT_READY: bool = false;
+/// The hardware context, suspend/reset and ring teardown contracts remain open.
+pub(super) const SUBMIT_READY: bool = false;
 
 /// The node whose queues become hardware queues: the 3D engine's first
 /// node. READ in 621.47 (`HANDOFF.md`, 2026-12-24): with hardware
@@ -90,26 +57,78 @@ const SUBMIT_READY: bool = false;
 /// node 0".
 pub(crate) const NODE: u32 = 0;
 
-pub(crate) fn configure(value: Option<u32>) -> u32 {
-    let mode = value.unwrap_or(0) & (TRACK | ADVERTISE | BIND);
-    set_mode(mode);
-    mode
+#[repr(C)]
+struct Feature {
+    device: Handle,
+    id: u32,
+    enabled: u8,
+    reserved: [u8; 3],
 }
 
-/// The queue DDIs use the table.
-pub(crate) fn tracking() -> bool {
-    mode() & TRACK != 0
+#[repr(C)]
+struct Interface26 {
+    prefix: DxgkInterface,
+    intervening: [Pvoid; 38],
+    is_feature_enabled: Option<unsafe extern "system" fn(*mut Feature) -> NtStatusRaw>,
 }
 
-/// `node` reports that it takes hardware queues.
-pub(crate) fn advertised(node: u32) -> bool {
-    advertised_in(mode(), SUBMIT_READY, node)
+const _: () = {
+    assert!(offset_of!(Feature, id) == 8);
+    assert!(offset_of!(Feature, enabled) == 12);
+    assert!(size_of::<Feature>() == 16);
+    assert!(offset_of!(Interface26, is_feature_enabled) == 0x1d0);
+    assert!(size_of::<Interface26>() == 0x1d8);
+};
+
+/// Selected once per adapter start. Another adapter cannot grant permission.
+#[derive(Clone, Copy)]
+pub(super) struct Mode {
+    pub tracking: bool,
+    pub enabled: bool,
 }
 
-/// Advertising without tracking would send Dxgkrnl to the old model of the
-/// queue DDIs, so it needs both bits.
-pub(crate) const fn advertised_in(mode: u32, ready: bool, node: u32) -> bool {
-    ready && node == NODE && mode & (TRACK | ADVERTISE | BIND) == TRACK | ADVERTISE | BIND
+impl Mode {
+    /// # Safety
+    /// PASSIVE_LEVEL, under StartDevice serialization, before publication.
+    /// The interface covers its reported size and its callback is live.
+    pub(super) unsafe fn start(interface: *const DxgkInterface, mask: u32, ready: bool) -> Self {
+        let prefix = unsafe { &*interface };
+        let version = prefix.version.min(REGISTERED_INTERFACE);
+        let requested = mask & MASK == MASK;
+        // Calling back declares support to Windows. Do not query just to probe.
+        let mut allowed = false;
+        if ready
+            && requested
+            && version == DXGKDDI_INTERFACE_VERSION_WDDM2_6
+            && prefix.size as usize >= size_of::<Interface26>()
+            && !prefix.device_handle.is_null()
+            && let Some(query) = unsafe { (*interface.cast::<Interface26>()).is_feature_enabled }
+        {
+            // 621.47 1418bc300..1418bc4b6, legacy +1d0h path (no +1e8h in 2.6).
+            let mut feature = Feature {
+                device: prefix.device_handle,
+                id: 0, // DXGK_FEATURE_HWSCH
+                enabled: 0,
+                reserved: [0; 3],
+            };
+            let status = unsafe { query(&mut feature) };
+            allowed = status >= 0 && feature.enabled == 1;
+        }
+        Self {
+            tracking: mask & TRACK != 0,
+            enabled: may_advertise(&Enablement {
+                trial_advertise: requested,
+                submit_ready: ready,
+                feature_enabled: allowed,
+                interface_version: version,
+                gpu_mmu: true, // fill_node_metadata sets GpuMmuSupported on every node.
+            }),
+        }
+    }
+
+    pub(super) fn advertised(self, node: u32) -> bool {
+        self.enabled && node == NODE
+    }
 }
 
 /// The user-mode record of `DxgkDdiCreateHwQueue`, validated as stock

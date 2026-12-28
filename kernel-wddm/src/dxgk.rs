@@ -587,6 +587,7 @@ pub struct WddmAdapterContext {
     pub(crate) cuda_limit_retry_stop: AtomicBool,
     /// Ensures at most one fallback retry worker is started per `StartDevice`..`StopDevice` cycle.
     cuda_limit_retry_started: AtomicBool,
+    hwq_mode: hwq::Mode,
     /// Notification event signaled whenever fallback retry work is queued for this adapter.
     cuda_limit_retry_wake: core::cell::UnsafeCell<KEvent>,
     /// Lifecycle-managed system thread (`PsCreateSystemThread` + `KeWaitForSingleObject` join +
@@ -2623,14 +2624,10 @@ unsafe extern "system" fn dxgk_ddi_start_device(
     intr::MODE.store(intr_mode, Ordering::Relaxed);
     klog::record(b"TrialIntr", u64::from(intr_mode), 0, 0, 0);
     // Hardware queues (issue #153); absent on an installed system.
-    let hwq_mode = hwq::configure(unsafe { driver_settings::trial_dword("HwQueues") });
-    klog::record(
-        b"TrialHwQ",
-        u64::from(hwq_mode),
-        u64::from(hwq::advertised(hwq::NODE)),
-        0,
-        0,
-    );
+    let mask = unsafe { driver_settings::trial_dword("HwQueues") }.unwrap_or(0) & hwq::MASK;
+    let mode = unsafe { hwq::Mode::start(dxgk_interface, mask, hwq::SUBMIT_READY) };
+    unsafe { (*ptr).hwq_mode = mode };
+    klog::record(b"TrialHwQ", u64::from(mask), u64::from(mode.enabled), 0, 0);
     let initialized = unsafe { start_runtime(&mut *ptr, dxgk_interface) };
     unsafe {
         finish_start(
@@ -6300,7 +6297,8 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     // The runtime handle is an input, never a valid output on failure.
     // 621.01 1419093DF-3F9 writes the constructor result even when null.
     arg.h_hw_queue = core::ptr::null_mut();
-    let tracked = hwq::tracking();
+    let mode = unsafe { (*ctx).hwq_mode };
+    let tracked = mode.tracking;
     // Stock validates the user-mode record before it creates anything and
     // answers a malformed one with STATUS_INVALID_PARAMETER; no record at
     // all is accepted (READ in 621.47). Only done for tracked queues, so
@@ -6379,7 +6377,7 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
         };
         arg.h_hw_queue = raw;
     }
-    if let Some(r) = request.filter(|r| r.user_ring() && hwq::binding_enabled()) {
+    if let Some(r) = request.filter(|r| r.user_ring() && mode.advertised(cw.node_ordinal)) {
         // A failure leaves the queue without a channel: its submissions
         // are refused, as before.
         unsafe { bind_queue_ring(ctx, cw.handle, handle, &r, arg) };
@@ -6565,7 +6563,7 @@ unsafe extern "system" fn dxgk_ddi_submit_command_to_hw_queue(
     }
     let hwq_h = hwq.handle;
     if hwq.tracked {
-        if !hwq::binding_enabled() {
+        if !unsafe { (*ctx).hwq_mode.enabled } {
             return NtStatus::NOT_SUPPORTED.raw();
         }
         return unsafe { submit_to_tracked_queue(ctx, hwq_h, hwq.progress_cpu_va, arg) };
@@ -7098,7 +7096,7 @@ unsafe extern "system" fn dxgk_ddi_destroy_context(h_context: Pvoid) -> NtStatus
                 u64::from(ctx.lanes[lane].completed.load(Ordering::Acquire)),
             );
         }
-        if hwq::tracking() {
+        if ctx.hwq_mode.tracking {
             // Dxgkrnl destroys a context's queues first. Whatever is left
             // (none is bound to a channel yet) goes with the context.
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
@@ -10528,7 +10526,7 @@ unsafe extern "system" fn dxgk_ddi_notify_surprise_removal(
 }
 
 unsafe extern "system" fn dxgk_ddi_get_node_metadata(
-    _adapter: Pvoid,
+    adapter: Pvoid,
     node_ordinal_and_adapter_index: u32,
     node_metadata: Pvoid,
 ) -> NtStatusRaw {
@@ -10538,7 +10536,9 @@ unsafe extern "system" fn dxgk_ddi_get_node_metadata(
     // Exact x64 WDK `sizeof(DXGK_NODEMETADATA) == 0x4a`.
     let out = unsafe { core::slice::from_raw_parts_mut(node_metadata.cast::<u8>(), 0x4a) };
     let node_ordinal = node_ordinal_and_adapter_index & 0xffff;
-    let st = match fill_node_metadata(node_ordinal, hwq::advertised(node_ordinal), out) {
+    let ctx = adapter.cast::<WddmAdapterContext>();
+    let queues = !ctx.is_null() && unsafe { (*ctx).hwq_mode.advertised(node_ordinal) };
+    let st = match fill_node_metadata(node_ordinal, queues, out) {
         Ok(()) => NtStatus::SUCCESS.raw(),
         Err(nv_err) => NtStatus::from_nv_status(nv_err).raw(),
     };
