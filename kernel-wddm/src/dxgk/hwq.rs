@@ -20,8 +20,8 @@
 //! - USERD from the per-GPU pool as stock does it (here: the driver's own
 //!   page), the hardware channel id from the firmware (here: the token's
 //!   low word), the group id and the usable-entries value of the reply,
-//!   and four reply fields whose meaning to user mode is not known
-//!   (`+5Ch`, `+78h`, `+7Ch`, `+84h`);
+//!   the per-address-space mapping at `+5Ch` and the remaining reply
+//!   fields (`+78h`, `+7Ch`, `+84h`); see wddm-hw-create.md;
 //! - proof that the mapped vector fires for the queue on this GPU, the
 //!   release of a queue's channel at destroy, `DxgkDdiResetHwEngine` /
 //!   `DxgkDdiResumeHwEngine` and the type 0Ch fault report;
@@ -141,8 +141,8 @@ impl Mode {
     }
 }
 
-/// The user-mode record of `DxgkDdiCreateHwQueue`, validated as stock
-/// validates it. `Ok(None)`: no record, which stock accepts.
+/// The user-mode record of `DxgkDdiCreateHwQueue`. Only a null pointer
+/// skips the record checks in 14191A220, even for zero length.
 ///
 /// # Safety
 /// `arg.p_private_driver_data` must be readable for
@@ -151,7 +151,7 @@ impl Mode {
 pub(crate) unsafe fn queue_request(
     arg: &super::DxgkArgCreateHwQueue,
 ) -> Result<Option<nv_win_core::scheduler::hw_queue_wire::QueueRequest>, nv_win_abi::NvStatus> {
-    let data = if arg.p_private_driver_data.is_null() || arg.private_driver_data_size == 0 {
+    let data = if arg.p_private_driver_data.is_null() {
         None
     } else {
         Some(unsafe {

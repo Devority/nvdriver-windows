@@ -85,8 +85,8 @@ pub struct QueueRequest {
     pub ring_va: u64,
     /// `+20h`: ring size in bytes (8 per entry).
     pub ring_bytes: u32,
-    /// `+24h`: a handle; INFERRED to be the ring's allocation. Not used.
-    pub ring_handle: u32,
+    /// `+24h`: opaque 64-bit value copied to queue +E18h by 14191A3B0.
+    pub ring_handle: u64,
 }
 
 impl QueueRequest {
@@ -101,10 +101,9 @@ impl QueueRequest {
     }
 }
 
-/// Validate the queue-create private data as stock does (READ): size B4h,
-/// `'ADVN'`, word `+6` = 1, dword `+8` = B4h, dword `+0Ch` non-zero, low
-/// byte of the flags below 41h, flag bits 8 and 9 not both set. Stock
-/// answers anything else with `STATUS_INVALID_PARAMETER`.
+/// Record-only checks in 621.47 14191A220 and 14191B020. The adapter,
+/// existing queue list, engine and reserved VA interval checks require
+/// live context state and are still prerequisites for enabling submission.
 ///
 /// `None` input (no private data) is accepted by stock; it is returned as
 /// `Ok(None)` and such a queue has no user ring.
@@ -120,15 +119,28 @@ pub fn parse_queue_request(data: Option<&[u8]>) -> Result<Option<QueueRequest>, 
         return Err(bad);
     }
     let flags = u32_at(data, 0x10).ok_or(bad)?;
-    if flags & 0xFF >= 0x41 || flags & 0x300 == 0x300 {
+    let index = flags & 0xff;
+    if index > 0x40
+        || flags & 0x300 == 0x300
+        || (index != 0 && flags & 0x200 == 0)
+        || (flags & 0x400 != 0 && index == 0)
+    {
         return Err(bad);
     }
-    Ok(Some(QueueRequest {
+    let request = QueueRequest {
         flags,
         ring_va: u64_at(data, 0x18).ok_or(bad)?,
         ring_bytes: u32_at(data, 0x20).ok_or(bad)?,
-        ring_handle: u32_at(data, 0x24).ok_or(bad)?,
-    }))
+        ring_handle: u64_at(data, 0x24).ok_or(bad)?,
+    };
+    if request.user_ring()
+        && (request.ring_va > super::ring::ADDRESS_MASK
+            || request.ring_handle == 0
+            || request.ring_bytes < 0x80)
+    {
+        return Err(bad);
+    }
+    Ok(Some(request))
 }
 
 /// What the miniport writes back into the queue-create private data.
@@ -151,11 +163,9 @@ pub struct QueueReply {
 /// Write the reply fields whose meaning is established. `+54h` is all
 /// ones and `+A0h` zero (READ).
 ///
-/// BOUNDARY: stock also writes `+5Ch` (u64 from control `00801802h`),
-/// `+78h` (u32), and with one capability `+7Ch` / `+84h` (u64 each).
-/// Their meaning is INFERRED only (USERD and doorbell locations for user
-/// mode), so they are left as the caller passed them. A queue must not be
-/// advertised to user mode until these are settled.
+/// 141916500 also writes the mapped GPU address from 141933060 at +5Ch,
+/// channel +10h at +78h, and two conditional addresses at +7Ch/+84h.
+/// Leave these untouched until the backing objects exist in this driver.
 pub fn write_queue_reply(data: &mut [u8], reply: &QueueReply) -> Result<(), NvStatus> {
     if data.len() != QUEUE_PRIVATE_SIZE {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -451,10 +461,32 @@ mod tests {
         let mut d = good;
         d[12..16].fill(0);
         assert_eq!(parse_queue_request(Some(&d)), bad);
-        // Low flag byte 41h and above, and bits 8 + 9 together.
-        assert_eq!(parse_queue_request(Some(&queue_data(0x841))), bad);
-        assert!(parse_queue_request(Some(&queue_data(0x840))).is_ok());
-        assert_eq!(parse_queue_request(Some(&queue_data(0xB00))), bad);
+        for flags in [0xa41, 0x840, 0xb00, 0x901, 0xc00, 0xe00] {
+            assert_eq!(parse_queue_request(Some(&queue_data(flags))), bad);
+        }
+        for flags in [0xa40, 0xe01, 0xe40, 0x100] {
+            assert!(parse_queue_request(Some(&queue_data(flags))).is_ok());
+        }
+    }
+
+    #[test]
+    fn queue_user_ring_checks_all_eight_bytes_of_the_handle() {
+        let mut d = queue_data(0x800);
+        let bad = Err(NvStatus::INVALID_ARGUMENT);
+        d[0x24..0x2c].fill(0);
+        assert_eq!(parse_queue_request(Some(&d)), bad);
+        d[0x28] = 1;
+        d[0x18..0x20].copy_from_slice(&super::super::ring::ADDRESS_MASK.to_le_bytes());
+        d[0x20..0x24].copy_from_slice(&0x80u32.to_le_bytes());
+        let q = parse_queue_request(Some(&d)).unwrap().unwrap();
+        assert_eq!(q.ring_handle, 1 << 32);
+        d[0x20] = 0x7f;
+        assert_eq!(parse_queue_request(Some(&d)), bad);
+        d[0x20] = 0x80;
+        d[0x1d] = 1;
+        assert_eq!(parse_queue_request(Some(&d)), bad);
+        d[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        assert!(parse_queue_request(Some(&d)).is_ok());
     }
 
     #[test]

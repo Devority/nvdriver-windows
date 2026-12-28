@@ -513,12 +513,12 @@ fn queue_record(flags: u32) -> [u8; 0xB4] {
     d[0x10..0x14].copy_from_slice(&flags.to_le_bytes());
     d[0x18..0x20].copy_from_slice(&0x0400_0000u64.to_le_bytes());
     d[0x20..0x24].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    d[0x24..0x2c].copy_from_slice(&0x4000_0123u64.to_le_bytes());
     d
 }
 
 #[test]
 fn a_tracked_queue_validates_the_user_mode_record_as_stock_does() {
-    const INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
     with_adapter(Some(TRACK), |ctx| {
         let mut c = context(ctx, 7, 0);
         // The record a D3D12 direct queue sends on stock is accepted.
@@ -535,6 +535,12 @@ fn a_tracked_queue_validates_the_user_mode_record_as_stock_does() {
         // Nothing is written back while the queue has no channel.
         assert_eq!(good, queue_record(0x1900));
         assert_eq!(unsafe { dxgk_ddi_destroy_hw_queue(q.cast()) }, 0);
+        a.private_driver_data_size = 0;
+        assert_eq!(
+            unsafe { dxgk_ddi_create_hw_queue(from_mut(&mut *c).cast(), &mut a) },
+            nv_win_abi::NtStatus::INSUFFICIENT_RESOURCES.raw()
+        );
+        assert!(a.h_hw_queue.is_null());
         // A malformed record is refused before a queue exists.
         for bad in [
             {
@@ -544,6 +550,12 @@ fn a_tracked_queue_validates_the_user_mode_record_as_stock_does() {
             },
             queue_record(0x841),
             queue_record(0xB00),
+            queue_record(0x840),
+            {
+                let mut d = queue_record(0x1900);
+                d[0x24..0x2c].fill(0);
+                d
+            },
         ] {
             let mut bad = bad;
             let mut a: DxgkArgCreateHwQueue = unsafe { core::mem::zeroed() };
@@ -551,7 +563,7 @@ fn a_tracked_queue_validates_the_user_mode_record_as_stock_does() {
             a.p_private_driver_data = bad.as_mut_ptr().cast();
             assert_eq!(
                 unsafe { dxgk_ddi_create_hw_queue(from_mut(&mut *c).cast(), &mut a) },
-                INVALID_PARAMETER
+                nv_win_abi::NtStatus::INSUFFICIENT_RESOURCES.raw()
             );
             assert!(a.h_hw_queue.is_null());
         }

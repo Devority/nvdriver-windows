@@ -6328,14 +6328,12 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
     arg.h_hw_queue = core::ptr::null_mut();
     let mode = unsafe { (*ctx).hwq_mode };
     let tracked = mode.tracking;
-    // Stock validates the user-mode record before it creates anything and
-    // answers a malformed one with STATUS_INVALID_PARAMETER; no record at
-    // all is accepted (READ in 621.47). Only done for tracked queues, so
-    // the default path is unchanged.
+    // Validate before allocating a slot. The default path does not parse queue records.
     let request = if tracked {
         match unsafe { hwq::queue_request(arg) } {
             Ok(r) => r,
-            Err(e) => return NtStatus::from_nv_status(e).raw(),
+            // 141916490 translates a null queue from the constructor, including bad records.
+            Err(_) => return NtStatus::INSUFFICIENT_RESOURCES.raw(),
         }
     } else {
         None
@@ -6369,7 +6367,7 @@ unsafe extern "system" fn dxgk_ddi_create_hw_queue(
                 u64::from(handle),
                 u64::from(r.flags) | u64::from(r.ring_bytes) << 32,
                 r.ring_va,
-                u64::from(r.ring_handle),
+                r.ring_handle,
             );
         }
     }

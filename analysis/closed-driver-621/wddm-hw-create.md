@@ -1,0 +1,65 @@
+# Hardware queue creation in 621.47 (#153)
+
+Static REA of x64 `nvlddmkm.sys`, SHA-256
+`65d6a3f5d8af3955a3e7026fe650343c9c3101b94c14224164a9d27af6e03774`.
+Addresses use image base `0x140000000`. The register and offset names below
+refer to the stock objects. No GB203 hardware queue has run in this driver.
+
+## Input and error propagation [A/D]
+
+The [callback inventory](wddm-callback-inventory.csv) places
+`DxgkDdiCreateHwQueue` at `+0x380`. `0x14189a5c0` rejects a null context
+or argument pointer with `0xc000000d`. Otherwise `0x141916490` assigns
+the result of `0x141916500` to the output handle. A null result returns
+`0xc000009a`. That includes a failure of `0x14191a220` to construct the
+queue because the private record failed validation. The validation event
+itself reports `0xc000000d`.
+
+The constructor skips validation only for a null private pointer. Otherwise
+it checks the size at argument `+0xc` and the header at argument `+0x10`
+before calling `0x14191b020`. The magic is `0x4e564441`, the word at `+6`
+is 1, the size at `+8` must equal the supplied length and `0xb4`, and the
+dword at `+0xc` must be nonzero.
+
+- `0x14191b054–0x14191b0f7`: the low byte of flags at `+0x10` is at most
+  `0x40`. A nonzero value requires bit 9. Bits 8 and 9 exclude each other.
+  `0x14191b190–0x14191b19e`: bit 10 requires bit 9 and a nonzero low byte.
+- With bit 11 set, `0x140e33d80` checks the ring VA (`+0x18`) against
+  the reserved interval at `+0x1a0/+0x1a8` of the address-space object
+  and the upper bound `0xffffffffff`. `0x14191b2a8–0x14191b2b5` checks
+  a nonzero **qword** at `+0x24` and at least `0x80` bytes at `+0x20`.
+  `0x14191a3b0` also copies all eight bytes at `+0x24` to queue `+0xe18`.
+- The parser checks the record alone. Bit 8 also requires adapter
+  `+0x3b6c` mask `0x20` and a queue list check in `0x140e36f60`.
+  Bit 11 needs the reserved interval check, a capability bit and engine
+  flags `& 0x02080000`. These need actual adapter and context state.
+
+## Queue reply [A/D]
+
+`0x1419166ac–0x14191676a` writes the following fields:
+
+| Offset | Source |
+|---|---|
+| `+0x40` | zero-extended queue dword `+0x70`, from the nonzero ID obtained by `0x14191a3b0` |
+| `+0x48`, `+0x4c` | channel dwords `+0x130`, `+8` |
+| `+0x50` | `0x140e6fdd0`: channel `+0x22c`, capped at `0x180` when engine dword `+4` bit 16 is set and bit 7 is clear |
+| `+0x54` | eight bytes of `ff` |
+| `+0x5c` | `0x141933060(address_space, 0)` |
+| `+0x78` | channel dword `+0x10` |
+| `+0x7c`, `+0x84` | with capability bit 61: address-space `+0x40a40`, then `+0x40a48` plus the low 32 bits of engine `+0x20` times stride `+0x40a50` |
+| `+0xa0` | zero qword |
+
+`0x141933060` uses the address already assigned at `+0x1d0`. With bit 3
+at `+0x198` clear and a nonzero address it prepares a `0x68`-byte
+`0x00801802` request. The record includes the address at `+0x28`, the
+pointer to `0x10000` at `+0x30`, `0x1000` at `+0x44`, and `0xf` in each
+of `+0x14` and `+0x18`. The flags at `+0x50` are `0x40010003` plus
+`0x300` for architecture `>= 0x1b0`. On those architectures with bit 3
+clear at adapter `+0x3b6c`, the second request uses address `+0x1000`,
+value `0x30090` and flags `0x40010203`. A failed request returns zero.
+The success path sets bit 3 at `+0x198`; argument zero selects the base,
+whereas a nonzero argument selects base `+0x1090`.
+
+The driver's own address allocation and mapping lifetime remain open.
+Copying a captured virtual address would give no guarantee of a valid
+mapping in a new process. Keep advertisement disabled.
