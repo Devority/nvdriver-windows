@@ -211,15 +211,16 @@ impl Submission {
 /// 180h, GP count `+14h`, flags `+178h`; with the user-ring flag: put
 /// `+78h`, ring VA `+7Ch`, channel id `+8Ch`, new entries `+90h`; with the
 /// linked flag: count `+94h`, then 1Ch records
-/// `{put, ring VA, 8 bytes, channel id, new entries}` from `+98h`.
+/// `{put, ring VA, allocation, new put, channel id, new entries}` from `+98h`.
 ///
 /// Zero new entries falls back as in stock (READ): the queue's own to the
 /// GP count at `+14h` (`140E63755h`), a linked one to the queue's own
 /// (`140E399DDh`).
 ///
-/// Only the user-ring form is accepted here: it is the only form seen from
-/// user mode with hardware scheduling on. A record without that flag is
-/// refused (`NOT_SUPPORTED`) so that the caller can fall to its boundary.
+/// Only a fixed user ring is supported. Stock resolves a nonzero allocation
+/// (`+84h`, linked `+0Ch`) with `140E71D40h` and applies a second put
+/// (`+88h`, linked `+10h`) on the new ring (`140E38BE0h`, `140E39980h`).
+/// Refuse the whole submission before any kick until we can change rings.
 pub fn parse_submission(data: &[u8]) -> Result<Submission, NvStatus> {
     let bad = NvStatus::INVALID_ARGUMENT;
     if data.len() < SUBMIT_HEADER_SIZE
@@ -235,7 +236,7 @@ pub fn parse_submission(data: &[u8]) -> Result<Submission, NvStatus> {
         return Err(bad);
     }
     let flags = u32_at(data, 0x178).ok_or(bad)?;
-    if flags & SUBMIT_FLAG_USER_RING == 0 {
+    if flags & SUBMIT_FLAG_USER_RING == 0 || u32_at(data, 0x84).ok_or(bad)? != 0 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let or = |count: u32, fallback: u32| if count != 0 { count } else { fallback };
@@ -254,6 +255,9 @@ pub fn parse_submission(data: &[u8]) -> Result<Submission, NvStatus> {
         }
         for (i, slot) in linked[..linked_count].iter_mut().enumerate() {
             let at = 0x98 + i * LINKED_SIZE;
+            if u32_at(data, at + 0x0C).ok_or(bad)? != 0 {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
             *slot = Kick {
                 put: u32_at(data, at).ok_or(bad)?,
                 ring_va: u64_at(data, at + 4).ok_or(bad)?,
@@ -559,6 +563,22 @@ mod tests {
         // Without the linked flag the count field is not read.
         let s = parse_submission(&submit_data(0x10, &linked)).unwrap();
         assert_eq!(s.kicks().count(), 1);
+    }
+
+    #[test]
+    fn ring_change_on_any_channel_refuses_the_whole_submission() {
+        let mut d = submit_data(0x50, &[Kick::default(); 2]);
+        let unsupported = Err(NvStatus::NOT_SUPPORTED);
+        for at in [0x84, 0x98 + 0x0C, 0x98 + LINKED_SIZE + 0x0C] {
+            d[at + 3] = 1;
+            assert_eq!(parse_submission(&d), unsupported);
+            d[at + 3] = 0;
+            d[at + 4] = 1;
+            assert!(parse_submission(&d).is_ok());
+        }
+        d[0x98 + 0x0C] = 1;
+        d[0x178] = SUBMIT_FLAG_USER_RING as u8;
+        assert!(parse_submission(&d).is_ok());
     }
 
     #[test]
