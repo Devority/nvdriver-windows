@@ -24,21 +24,21 @@ class ClassifyBuildChangesTests(unittest.TestCase):
         self.assertFalse(mod.classify_paths([".github/workflows/ci.yml"]))
 
     def test_non_pr_event_forces_full_gate(self):
-        with tempfile.NamedTemporaryFile(mode="r+", encoding="utf-8") as tmp:
-            rc = mod.main(event_name="merge_group", output_path=tmp.name)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "github_output"
+            rc = mod.main(event_name="merge_group", output_path=str(out))
             self.assertEqual(rc, 0)
-            tmp.seek(0)
-            self.assertEqual(tmp.read().strip(), "docs_only=false")
+            self.assertEqual(out.read_text(encoding="utf-8").strip(), "docs_only=false")
 
     def test_missing_second_parent_fails_closed(self):
         def fake_run(cmd, **_kwargs):
             return subprocess.CompletedProcess(cmd, 1, b"", b"")
 
-        with tempfile.NamedTemporaryFile(mode="r+", encoding="utf-8") as tmp:
-            rc = mod.main(event_name="pull_request", output_path=tmp.name, run_fn=fake_run)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "github_output"
+            rc = mod.main(event_name="pull_request", output_path=str(out), run_fn=fake_run)
             self.assertEqual(rc, 0)
-            tmp.seek(0)
-            self.assertEqual(tmp.read().strip(), "docs_only=false")
+            self.assertEqual(out.read_text(encoding="utf-8").strip(), "docs_only=false")
 
     def test_pr_docs_only_outputs_true(self):
         def fake_run(cmd, **_kwargs):
@@ -46,11 +46,11 @@ class ClassifyBuildChangesTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"abc\n", b"")
             return subprocess.CompletedProcess(cmd, 0, b"README.md\x00docs/INSTALL.md\x00", b"")
 
-        with tempfile.NamedTemporaryFile(mode="r+", encoding="utf-8") as tmp:
-            rc = mod.main(event_name="pull_request", output_path=tmp.name, run_fn=fake_run)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "github_output"
+            rc = mod.main(event_name="pull_request", output_path=str(out), run_fn=fake_run)
             self.assertEqual(rc, 0)
-            tmp.seek(0)
-            self.assertEqual(tmp.read().strip(), "docs_only=true")
+            self.assertEqual(out.read_text(encoding="utf-8").strip(), "docs_only=true")
 
 
 if __name__ == "__main__":
