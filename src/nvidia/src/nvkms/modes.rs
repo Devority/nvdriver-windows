@@ -2725,17 +2725,17 @@ fn limits_collect_vtb_block(blk: &[u8; 128], base: &[u8; 128], acc: &mut SyncLim
     if 18 * num_dtd + 3 * num_cvt + 2 * num_std > 122 {
         return;
     }
-    let mut off = 5usize;
     let mut i = 0usize;
     while i < num_dtd {
-        if let Some(m) = parse_dtd_raw(&blk[off..off + 18], 0, 0, false) {
+        let dtd_off = 5 + i * 18;
+        if let Some(m) = parse_dtd_raw(&blk[dtd_off..dtd_off + 18], 0, 0, false) {
             if !acc.push_timing(&m) {
                 break;
             }
-            off += 18;
         }
         i += 1;
     }
+    let mut off = 5 + num_dtd * 18;
     let mut c = 0usize;
     while c < num_cvt {
         let raw = crate::le::idx::u16(&blk[off..off + 2], 0);
@@ -6718,5 +6718,19 @@ mod tests {
             extract_edid_sync_limits(&did13_end_svd),
             Some([56_250, 67_500, 50_000, 60_000])
         );
+
+        // 33. VTB-EXT with an invalid first DTD still advances past all 18 bytes so subsequent
+        //     DTDs and standard timings decode at their true offsets.
+        let mut vtb_invalid_first_dtd = [0u8; 256];
+        vtb_invalid_first_dtd[..128].copy_from_slice(&vtb_edid[..128]);
+        vtb_invalid_first_dtd[128..133].copy_from_slice(&[0x10, 0x01, 2, 0, 1]);
+        // Slot 0 (133..151) left zeroed (invalid DTD); slot 1 (151..169) carries valid 50 Hz DTD.
+        vtb_invalid_first_dtd[151..169].copy_from_slice(&vtb_edid[133..151]);
+        // Standard timing at offset 5 + 2*18 = 41 (169..171): 1280x1024 @ 85 Hz (DMT).
+        vtb_invalid_first_dtd[169..171].copy_from_slice(&[0x81, 0x99]);
+        update_block_checksum((&mut vtb_invalid_first_dtd[128..256]).try_into().unwrap());
+        let lim = extract_edid_sync_limits(&vtb_invalid_first_dtd).unwrap();
+        assert_eq!((lim[0], lim[2]), (37_500, 50_000));
+        assert!(lim[1] > 67_500 && lim[3] >= 85_000);
     }
 }
