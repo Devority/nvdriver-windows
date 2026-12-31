@@ -4,6 +4,8 @@
 //! Ported from `nvdriver/src/nvidia/src/gpu/gsp_pointer_controls.rs` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use crate::gpu::gsp_rpc::GspAbiVersion;
+use crate::le::idx;
+use crate::rmapi::status;
 use nv_win_abi::wddm::esc_id;
 
 /// Every R620 (`620.x`/`621.x`) exported RM control whose parameter struct holds an `NvP64`
@@ -185,6 +187,39 @@ pub const WIN_HOST_CONVERTED_LEGACY: [u32; 20] = [
     0x02, 0x03, 0x05, 0x06, 0x0e, 0x0f, 0x10, 0x12, 0x13, 0x14, 0x1b, 0x3e, 0x3f, 0x40, 0x70, 0x71,
     0x76, 0x81, 0x82, 0x83,
 ];
+
+pub const SET_MSA_PROPERTIES: u32 = 0x0073_136a;
+pub(crate) const MSA_DEBUG_BYTES: usize = 26;
+
+pub(crate) fn msa_debug_ptr(params: &[u8]) -> Option<u64> {
+    (params.len() == 64).then(|| idx::u64(params, 56))
+}
+
+/// Send even a disabled MSA override. Only the optional debug values come back to V1.
+/// [S] rmapi_deprecated_control.c:658-735, [D] _nv012972rm.
+#[inline(never)]
+pub fn set_msa_properties(
+    params: &[u8],
+    debug: &mut [u8],
+    control: impl FnOnce(u32, &mut [u8]) -> u32,
+) -> u32 {
+    let Some(ptr) = msa_debug_ptr(params) else {
+        return status::INVALID_ARGUMENT.0;
+    };
+    let expected = if ptr == 0 { 0 } else { MSA_DEBUG_BYTES };
+    if debug.len() != expected {
+        return status::INVALID_ARGUMENT.0;
+    }
+    let mut v2 = [0u8; 80];
+    idx::copy(&mut v2[..52], params);
+    v2[52] = u8::from(ptr != 0);
+    idx::copy(&mut v2[54..], debug);
+    let st = control(crate::rmapi::ctrl_ext9::CMD_DISP73_1381, &mut v2);
+    if st == 0 {
+        idx::copy(debug, &v2[54..]);
+    }
+    st
+}
 
 /// Returns true if `cmd` holds an `NvP64` user pointer or requires CPU-RM handling under `abi`.
 pub fn holds_user_pointer(abi: GspAbiVersion, cmd: u32) -> bool {
