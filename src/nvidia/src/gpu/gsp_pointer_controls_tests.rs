@@ -346,3 +346,98 @@ fn msa_refuses_incomplete_buffers_before_sending() {
         );
     }
 }
+
+#[test]
+fn execute_set_msa_properties_handles_null_and_nonnull_debug_pointers() {
+    use crate::le::idx;
+    use crate::rmapi::status;
+
+    // V2 inline target 0x0073_1381 is forwarded flat on both R580 and R620.
+    assert!(forwards_flat(GspAbiVersion::R580, 0x0073_1381));
+    assert!(forwards_flat(GspAbiVersion::R620, 0x0073_1381));
+    assert!(!forwards_flat(GspAbiVersion::R580, SET_MSA_PROPERTIES));
+    assert!(!forwards_flat(GspAbiVersion::R620, SET_MSA_PROPERTIES));
+
+    // Null debug pointer: neither copy_in nor copy_out runs; V2 receives bDebugEnable=0.
+    let mut v1 = [0u8; MSA_V1_PARAMS_BYTES];
+    idx::put_u32(&mut v1, 4, 0x20);
+    v1[10] = 1;
+    let mut forwarded = false;
+    let st = execute_set_msa_properties(
+        &v1,
+        |_, _| panic!("copy_in must not run for null debug pointer"),
+        |v2_cmd, v2| {
+            forwarded = true;
+            assert_eq!((v2_cmd, v2.len()), (0x0073_1381, 80));
+            assert_eq!(&v2[..52], &v1[..52]);
+            assert_eq!(&v2[52..], &[0u8; 28]);
+            v2.fill(0xaa);
+            0
+        },
+        |_, _| panic!("copy_out must not run for null debug pointer"),
+    );
+    assert_eq!((st, forwarded), (0, true));
+
+    // Non-null debug pointer: copy_in -> inline V2 -> copy_out on success.
+    let ptr = 0x7fff_4000_1234;
+    idx::put_u64(&mut v1, 56, ptr);
+    let mut copied_out = [0u8; MSA_DEBUG_BYTES];
+    let st = execute_set_msa_properties(
+        &v1,
+        |va, dst| {
+            assert_eq!(va, ptr);
+            dst.fill(0x42);
+            true
+        },
+        |v2_cmd, v2| {
+            assert_eq!(v2_cmd, 0x0073_1381);
+            assert_eq!(v2[52..54], [1, 0]);
+            assert_eq!(&v2[54..], &[0x42; MSA_DEBUG_BYTES]);
+            v2[54..].fill(0x99);
+            0
+        },
+        |va, src| {
+            assert_eq!(va, ptr);
+            copied_out.copy_from_slice(src);
+            true
+        },
+    );
+    assert_eq!(st, 0);
+    assert_eq!(copied_out, [0x99; MSA_DEBUG_BYTES]);
+
+    // copy_in failure aborts before invoking control; firmware error skips copy_out;
+    // copy_out failure turns success into INVALID_ARGUMENT.
+    assert_eq!(
+        execute_set_msa_properties(
+            &v1,
+            |_, _| false,
+            |_, _| panic!("control must not run after copy_in failure"),
+            |_, _| panic!(),
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        execute_set_msa_properties(
+            &v1,
+            |_, dst| {
+                dst.fill(1);
+                true
+            },
+            |_, _| status::NOT_SUPPORTED.0,
+            |_, _| panic!("copy_out must not run on control error"),
+        ),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        execute_set_msa_properties(
+            &v1,
+            |_, dst| {
+                dst.fill(1);
+                true
+            },
+            |_, _| 0,
+            |_, _| false,
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+}
